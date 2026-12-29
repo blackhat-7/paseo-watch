@@ -86,7 +86,7 @@ public final class PaseoWatchStore {
         let waiting = Set(permissions.map { $0.id.hostID })
         let groups = Dictionary(grouping: agents) { agent -> String in
             let project = agent.projectName?.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
-            return project.isEmpty ? "其他" : project
+            return project.isEmpty ? "Other" : project
         }
         return groups.map { AgentProjectGroup(title: $0.key, agents: $0.value) }.sorted { a, b in
             let aWaiting = a.agents.contains { waiting.contains($0.hostID) }
@@ -135,7 +135,7 @@ public final class PaseoWatchStore {
 
     public var workspaceProjectGroups: [WorkspaceProjectGroup] {
         let waiting = Set(permissions.map(\.id.hostID))
-        let projects = Dictionary(grouping: workspaceGroups) { $0.projectName ?? "其他" }
+        let projects = Dictionary(grouping: workspaceGroups) { $0.projectName ?? "Other" }
         let ranked = projects.map { title, workspaces in
             let agents = workspaces.flatMap(\.agents)
             return (group: WorkspaceProjectGroup(title: title, workspaces: workspaces),
@@ -328,6 +328,8 @@ public final class PaseoWatchStore {
     private func markAgentSeen(_ agentId: HostResourceID, updatedAt: Date? = nil) {
         unreadCompletedAgentIDs.remove(agentId)
         let activity = updatedAt ?? entries.first(where: { $0.hostID == agentId })?.updatedAt
+        // Other gateways can mark a chat as read while this store is open.
+        lastSeenAt = preferences.dictionary(forKey: Self.lastSeenKey) as? [String: TimeInterval] ?? [:]
         lastSeenAt[agentId.storageKey] = max(Date.now.timeIntervalSince1970, activity?.timeIntervalSince1970 ?? 0,
                                   lastSeenAt[agentId.storageKey] ?? 0)
         preferences.set(lastSeenAt, forKey: Self.lastSeenKey)

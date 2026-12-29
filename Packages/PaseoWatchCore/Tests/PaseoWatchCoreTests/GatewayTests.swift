@@ -3,6 +3,52 @@ import XCTest
 @testable import PaseoWatchCore
 
 final class GatewayTests: XCTestCase {
+    func testSeparateGatewayCredentials() throws {
+        let environment = [
+            "PASEO_WATCH_GATEWAY_URL": "https://desktop.example",
+            "PASEO_WATCH_GATEWAY_TOKEN": "test-desktop-credential",
+            "PASEO_WATCH_MAC_URL": "https://laptop.example",
+            "PASEO_WATCH_MAC_TOKEN": "test-laptop-credential",
+        ]
+        let pc = try XCTUnwrap(GatewayConfigStore(environment: environment).environmentConfig())
+        let mac = try XCTUnwrap(GatewayConfigStore(environment: environment, prefix: "PASEO_WATCH_MAC").environmentConfig())
+        XCTAssertEqual(pc.baseURL.host, "desktop.example")
+        XCTAssertEqual(mac.baseURL.host, "laptop.example")
+        XCTAssertEqual(mac.token, "test-laptop-credential")
+        XCTAssertEqual(pc.token, "test-desktop-credential")
+    }
+
+    @MainActor
+    func testOfflineGatewayDoesNotBlockOrRedirectActions() async throws {
+        let fixture = ConfigFixture(config: try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                                               token: "test-token-for-two-gateways"))
+        let desktop = GatewayMock()
+        let laptop = GatewayMock()
+        await desktop.setOffline(true)
+        let pc = PaseoWatchStore(gatewayStorage: fixture, gatewayFactory: { _ in desktop })
+        let mac = PaseoWatchStore(gatewayStorage: fixture, gatewayFactory: { _ in laptop })
+        defer { pc.disconnect(); mac.disconnect() }
+        pc.becameActive()
+        mac.becameActive()
+        await pc.refreshAgents()
+        await mac.refreshAgents()
+        XCTAssertFalse(pc.isConnected)
+        XCTAssertTrue(mac.isConnected)
+        let sent = await mac.sendMessage(agentId: "a", text: "hello")
+        XCTAssertTrue(sent)
+        await mac.refreshAgents()
+        await desktop.setOffline(false)
+        await laptop.setOffline(true)
+        await pc.refreshAgents()
+        await mac.refreshAgents()
+        XCTAssertTrue(pc.isConnected)
+        XCTAssertFalse(mac.isConnected)
+        let blocked = await mac.stopAgent(agentId: "a")
+        XCTAssertFalse(blocked)
+        let actions = await desktop.operations.filter { $0 != "snapshot" }
+        XCTAssertTrue(actions.isEmpty)
+    }
+
     func testGatewayConfigurationAndRequestEncoding() throws {
         let token = "local-test-token-0123456789"
         XCTAssertThrowsError(try GatewayConfig(baseURL: XCTUnwrap(URL(string: "http://example.com")), token: token))
@@ -307,7 +353,7 @@ final class GatewayTests: XCTestCase {
         store.becameActive()
         try await wait { store.isConnected }
         XCTAssertEqual(store.onlineHostCount, 2)
-        XCTAssertEqual(store.agentGroups.map(\.title), ["Shared", "Recent", "其他"])
+        XCTAssertEqual(store.agentGroups.map(\.title), ["Shared", "Recent", "Other"])
         XCTAssertEqual(store.agentGroups.first?.agents.map(\.serverId), ["air", "mini"])
         await store.loadWorkspaces()
         XCTAssertEqual(store.workspaces.count, 2)
@@ -381,7 +427,7 @@ final class GatewayTests: XCTestCase {
         XCTAssertNil(groups[4].branch)
 
         let projects = store.workspaceProjectGroups
-        XCTAssertEqual(projects.map(\.title), ["Shared", "Recent", "其他"])
+        XCTAssertEqual(projects.map(\.title), ["Shared", "Recent", "Other"])
         XCTAssertEqual(projects.first?.workspaces.map(\.serverId), ["air", "mini"])
         XCTAssertEqual(projects.first?.workspaces.map(\.workspaceTitle), ["Work", "Work"])
         XCTAssertEqual(projects.first?.workspaces.map(\.id), [groups[0].id, groups[2].id])
@@ -444,8 +490,11 @@ private actor GatewayMock: GatewayClient {
     var requestedCursor: TimelineCursor?
 
     func setPending(_ pending: Bool) { self.pending = pending }
+    private var offline = false
+    func setOffline(_ offline: Bool) { self.offline = offline }
 
     func request(_ operation: GatewayRequest) async throws -> Object {
+        if offline { throw GatewayHTTPClient.ClientError.network(-1009) }
         switch operation {
         case .snapshot:
             operations.append("snapshot")

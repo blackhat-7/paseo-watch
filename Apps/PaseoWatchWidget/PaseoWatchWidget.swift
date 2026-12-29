@@ -44,7 +44,7 @@ private struct ComplicationView: View {
                     icon.font(.headline)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Paseo").font(.headline)
-                        Text("点击查看 Agent").font(.caption)
+                        Text("Open agents").font(.caption)
                     }
                     .lineLimit(1)
                 }
@@ -70,7 +70,7 @@ struct PaseoWatchWidget: Widget {
             ComplicationView()
         }
         .configurationDisplayName("Paseo")
-        .description("快速打开 Paseo 查看和审批 Agent。")
+        .description("Open Paseo to view agents and review requests.")
         .supportedFamilies([.accessoryCircular, .accessoryCorner, .accessoryInline, .accessoryRectangular])
     }
 }

@@ -4,14 +4,15 @@ import SwiftUI
 struct PermissionSheetView: View {
     let store: PaseoWatchStore
     let request: PermissionRequest
+    let gatewayName: String
     @State private var submitting = false
 
     var body: some View {
         List {
             VStack(alignment: .leading, spacing: 5) {
-                if let host = compactHostLabel(request.hostLabel) {
-                    Text(host).font(.caption2).foregroundStyle(.secondary)
-                }
+                let host = request.hostLabel == "Local" ? nil : compactHostLabel(request.hostLabel)
+                Text([gatewayName, host].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption2).foregroundStyle(.secondary)
                 Text(request.title).font(.headline)
                 if request.tool != request.title {
                     Text(request.tool).font(.caption).foregroundStyle(.secondary)

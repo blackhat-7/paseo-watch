@@ -65,7 +65,7 @@ public struct AgentWorkspaceGroup: Identifiable, Sendable {
         let workspace = agents.compactMap { $0.workspace?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
         projectName = project
-        workspaceTitle = workspace ?? cwd?.split(separator: "/").last.map(String.init) ?? project ?? "其他"
+        workspaceTitle = workspace ?? cwd?.split(separator: "/").last.map(String.init) ?? project ?? "Other"
         if let project, !project.isEmpty {
             title = if let workspace, !workspace.isEmpty, workspace != project {
                 "\(project) · \(workspace)"
@@ -73,7 +73,7 @@ public struct AgentWorkspaceGroup: Identifiable, Sendable {
         } else if let workspace, !workspace.isEmpty {
             title = workspace
         } else {
-            title = cwd?.split(separator: "/").last.map(String.init) ?? "其他"
+            title = cwd?.split(separator: "/").last.map(String.init) ?? "Other"
         }
         self.agents = agents
     }

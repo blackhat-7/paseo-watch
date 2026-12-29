@@ -45,27 +45,33 @@ public struct GatewayConfigStore: GatewayConfigurationStorage {
 
     private let environment: [String: String]
     private let service: String
+    private let prefix: String
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment,
-                service: String = "org.paseowatch.gateway") {
+                service: String = "org.paseowatch.gateway", prefix: String = "PASEO_WATCH_GATEWAY") {
         self.environment = environment
         self.service = service
+        self.prefix = prefix
     }
 
     public func load() throws -> GatewayConfig? {
-        let url = environment["PASEO_WATCH_GATEWAY_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let token = environment["PASEO_WATCH_GATEWAY_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let certificate = try environment["PASEO_WATCH_GATEWAY_CERT"].map {
+        guard let config = try environmentConfig() else { return try loadSaved() }
+        if (try? loadSaved()) != config { try save(config) }
+        return config
+    }
+
+    func environmentConfig() throws -> GatewayConfig? {
+        let url = environment["\(prefix)_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = environment["\(prefix)_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let certificate = try environment["\(prefix)_CERT"].map {
             guard let data = Data(base64Encoded: $0) else { throw ConfigError.invalid }
             return data
         }
         if url?.isEmpty == false || token?.isEmpty == false || certificate != nil {
             guard let url, let base = URL(string: url), let token else { throw ConfigError.invalid }
-            let config = try GatewayConfig(baseURL: base, token: token, certificate: certificate)
-            if (try? loadSaved()) != config { try? save(config) }
-            return config
+            return try GatewayConfig(baseURL: base, token: token, certificate: certificate)
         }
-        return try loadSaved()
+        return nil
     }
 
     private var query: [String: Any] {

@@ -20,14 +20,14 @@ struct AgentChatView: View {
     }
 
     private var replyStatus: String? {
-        if isSending { return "发送中…" }
+        if isSending { return "Sending…" }
         guard isRunning else { return nil }
         if let tool = store.messages.last(where: { $0.role == .tool }) {
             let prefix = "Running "
             let name = tool.text.hasPrefix(prefix) ? String(tool.text.dropFirst(prefix.count)) : tool.text
-            return "正在执行 " + name + "…"
+            return "Running " + name + "…"
         }
-        return "正在回答…"
+        return "Replying…"
     }
 
     var body: some View {
@@ -38,9 +38,9 @@ struct AgentChatView: View {
                         Task { await store.loadOlderMessages(agentId: agentID, serverId: serverId) }
                     } label: {
                         if store.isLoadingOlderMessages {
-                            Text("加载中…").font(.caption2)
+                            Text("Loading…").font(.caption2)
                         } else {
-                            Label("加载更早消息", systemImage: "arrow.up")
+                            Label("Older messages", systemImage: "arrow.up")
                                 .font(.caption2)
                         }
                     }
@@ -84,10 +84,10 @@ struct AgentChatView: View {
                     .accessibilityHidden(true)
 
                 Section {
-                    TextField("输入或听写…", text: $draft)
+                    TextField("Type or dictate…", text: $draft)
                         .onSubmit { send(draft, clearDraft: true) }
-                    Button("继续") { send("继续") }
-                    Button("commit") { send("commit") }
+                    Button("Continue") { send("Continue") }
+                    Button("Commit") { send("commit") }
                 }
                 .disabled(!store.isConnected || isSending)
 
@@ -95,7 +95,7 @@ struct AgentChatView: View {
                     Button(role: .destructive) {
                         Task { await store.stopAgent(agentId: agentID, serverId: serverId) }
                     } label: {
-                        Label("停止", systemImage: "stop.fill")
+                        Label("Stop", systemImage: "stop.fill")
                     }
                     .tint(.red)
                     .disabled(!store.isConnected)
@@ -120,7 +120,7 @@ struct AgentChatView: View {
                     Circle()
                         .fill(.green)
                         .frame(width: 6, height: 6)
-                        .accessibilityLabel("正在回答")
+                        .accessibilityLabel("Replying")
                 }
             }
         }

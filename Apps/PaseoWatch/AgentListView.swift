@@ -27,14 +27,14 @@ struct AgentListView: View {
 
             if !store.permissions.isEmpty {
                 Button(action: showPermission) {
-                    Label("待审批 (\(store.permissions.count))", systemImage: "hand.raised.fill")
+                    Label("Approvals (\(store.permissions.count))", systemImage: "hand.raised.fill")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.orange)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 3)
                 }
                 .listRowBackground(Color.orange.opacity(0.19))
-                .accessibilityHint("打开下一项审批")
+                .accessibilityHint("Review the next request")
             }
 
             switch store.state {
@@ -49,7 +49,7 @@ struct AgentListView: View {
 
             let attention = store.attentionAgents
             if !attention.isEmpty {
-                Section("需关注") {
+                Section("Needs attention") {
                     ForEach(attention, id: \.hostID) { agent in
                         WatchAgentRow(store: store, agent: agent,
                                       subtitle: [agent.projectName, compactHostLabel(agent.hostLabel, branch: agent.branch)].compactMap { $0 }.joined(separator: " · "))
@@ -66,7 +66,6 @@ struct AgentListView: View {
             }
         }
         .refreshable { await store.refreshAgents() }
-        .navigationTitle("Agents")
         .toolbar {
             if store.isConnected {
                 ToolbarItem(placement: .primaryAction) {

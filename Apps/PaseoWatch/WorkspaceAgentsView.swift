@@ -18,7 +18,7 @@ struct WorkspaceAgentsView: View {
                                     ?? agent.status.capitalized)
                 }
             } else {
-                Text("此工作区暂无 Agent").foregroundStyle(.secondary)
+                Text("No agents in this workspace.").foregroundStyle(.secondary)
             }
         }
         .navigationTitle(group?.title ?? title)

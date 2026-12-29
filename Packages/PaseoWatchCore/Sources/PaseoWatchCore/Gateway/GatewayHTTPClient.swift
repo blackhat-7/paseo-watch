@@ -224,6 +224,7 @@ public struct GatewayHTTPClient: GatewayClient {
         }
         guard let url = parts.url else { throw ClientError.invalidResource }
         var result = URLRequest(url: url)
+        if case .snapshot = request { result.timeoutInterval = 10 }
         result.httpMethod = method
         result.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         if let body {

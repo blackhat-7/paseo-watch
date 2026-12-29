@@ -16,7 +16,7 @@ Rendered previews of the Agent list and chat with sample data.
 
 - Watch-only app (`WKWatchOnly`) for watchOS 10 or later.
 - A live agent list with status indicators and a green unread dot when an agent finishes.
-- Start agents, dictate prompts and follow-ups, or send **继续** (Continue) and **commit** with one tap.
+- Start agents, dictate prompts and follow-ups, or send **Continue** and **Commit** with one tap.
 - Read replies with native Markdown rendering. Swipe left to archive an agent.
 - Review permission requests from the list or chat and tap **Allow** or **Deny**.
 - Launch Paseo from circular, corner, inline, and rectangular WidgetKit complications. The rectangular widget also works in Smart Stack.
@@ -31,6 +31,12 @@ The Watch can use the paired iPhone's VPN when watchOS routes requests through t
 2. Start `node Gateway/server.mjs`. Skip the public tunnel. Set `PASEO_WATCH_GATEWAY_URL` to the private HTTPS URL including the port, and set `PASEO_WATCH_GATEWAY_TOKEN` in an unshared scheme.
 3. For a self-signed certificate, also set `PASEO_WATCH_GATEWAY_CERT` to the output of `openssl x509 -in cert.pem -outform DER | openssl base64 -A`. Use only the public certificate. The Watch validates the host and requires that exact certificate. Provision it again when renewing the certificate.
 4. If watchOS returns `-1200` for the pinned self-signed certificate, add an App Transport Security exception in the Watch app's local Info.plist. Under `NSAppTransportSecurity → NSExceptionDomains`, set `NSExceptionAllowsInsecureHTTPLoads` to `YES` for the single VPN address without its port. This allows the app to use its own trust check for that address. The pinned client still requires HTTPS. Keep this device-specific setting out of Git.
+
+### PC and Mac
+
+Run a separate gateway on each computer. Give each one its own token and certificate. Use the variables above for the PC. Set `PASEO_WATCH_MAC_URL`, `PASEO_WATCH_MAC_TOKEN`, and, for a self-signed certificate, `PASEO_WATCH_MAC_CERT` on the same Watch launch. Include both private IP addresses in the local exceptions if needed. The Watch saves the two configurations separately.
+
+Open **Computers** and tap **PC** or **Mac**. Each row shows connection status and pending approvals. If one computer goes offline, the other keeps working. Messages and approvals stay with the computer you selected.
 
 ## Public tunnel architecture
 
