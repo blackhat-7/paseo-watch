@@ -40,7 +40,9 @@ function respond(packet, requests, send, top) {
       break;
     case 'fetch_agents_request':
       send('fetch_agents_response', { requestId, entries: [
-        { agent: agent('a', '2026-01-01T00:00:00Z', [{ id: 'p1', name: 'Shell' }]),
+        { agent: agent('a', '2026-01-01T00:00:00Z', [{
+          id: 'p1', name: 'Shell', input: { command: 'echo hello', cwd: '/tmp/work', unrelated: 'hidden' },
+        }]),
           project: { projectName: 'Shared', checkout: { currentBranch: 'main' } } },
         { agent: agent('b', '2026-01-02T00:00:00Z'),
           project: { projectName: 'Other', checkout: { currentBranch: ' ' } } },
@@ -227,7 +229,9 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     assert.equal(snapshot.connected, true);
     assert.equal(snapshot.serverId, 'mini');
     assert.deepEqual(snapshot.agents.map(entry => entry.agent.id), ['a', 'c', 'b']);
-    assert.equal(snapshot.permissions[0].request.id, 'p1');
+    assert.deepEqual(snapshot.permissions[0].request, {
+      id: 'p1', name: 'Shell', command: 'echo hello', cwd: '/tmp/work',
+    });
     assert.equal(mock.requests[0].clientType, 'cli');
     assert.equal(mock.requests[0].auth.kind, 'localCredential');
     assert.equal(mock.requests[0].capabilities.all_providers, true);

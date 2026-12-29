@@ -1,6 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createSecureServer } from 'node:https';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +54,10 @@ function hostSession({ send, close, discover, requestTimeout }) {
   function rememberPermission(agentId, item) {
     if (typeof agentId !== 'string' || typeof item?.id !== 'string') return;
     const { id, name, title, description } = item;
-    permissions.set(permissionKey(agentId, id), { agentId, request: { id, name, title, description } });
+    const { command, cwd } = item.input ?? {};
+    permissions.set(permissionKey(agentId, id), {
+      agentId, request: { id, name, title, description, command, cwd },
+    });
   }
 
   function forgetPermissions(agentId) {
@@ -472,6 +476,7 @@ async function fetchTimeline(rpc, agentId, query) {
 
 export function createGateway({
   token, daemonURL = 'ws://127.0.0.1:6767/ws', auth, requestTimeout = 45000,
+  tls,
   webSocketFactory = url => new WebSocket(url),
 }) {
   if (typeof token !== 'string' || token.length < 16 || !/^[\x21-\x7e]+$/.test(token)) {
@@ -484,7 +489,9 @@ export function createGateway({
 
   const rpcFor = serverId => (type, fields, expected) =>
     daemon.select(serverId).request({ type, requestId: randomUUID(), ...fields }, expected);
-  const server = createServer({ requestTimeout: 60000, headersTimeout: 10000 }, async (req, res) => {
+  const options = { requestTimeout: 60000, headersTimeout: 10000 };
+  const server = tls ? createSecureServer({ ...options, ...tls }) : createServer(options);
+  server.on('request', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     const reply = (status, value, conditional = false) => {
@@ -612,7 +619,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
     const port = Number(process.env.PASEO_GATEWAY_PORT ?? 6789);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PASEO_GATEWAY_PORT.');
-    const server = createGateway({ token, auth, daemonURL: process.env.PASEO_DAEMON_URL, ...(webSocketFactory ? { webSocketFactory } : {}) });
+    const pem = process.env.PASEO_GATEWAY_PEM && readFileSync(process.env.PASEO_GATEWAY_PEM);
+    const server = createGateway({
+      token, auth, daemonURL: process.env.PASEO_DAEMON_URL, webSocketFactory,
+      tls: pem ? { key: pem, cert: pem } : undefined,
+    });
     server.on('error', () => {
       console.error('Could not listen on the gateway address.');
       process.exit(1);

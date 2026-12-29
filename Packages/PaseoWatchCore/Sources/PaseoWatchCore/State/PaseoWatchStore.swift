@@ -582,10 +582,16 @@ public final class PaseoWatchStore {
             let host = payload["serverId"]?.string
             guard !archivedDuringSnapshot.contains(.init(serverId: host, resourceId: agent)) else { return nil }
             let name = request["name"]?.string ?? "Tool"
+            let title = request["title"]?.string ?? name
+            let command = request["command"]?.string
+            let details = [
+                request["cwd"]?.string,
+                command.flatMap { title == "Run command: " + $0 ? nil : $0 },
+                request["description"]?.string,
+            ].compactMap { $0 }
             return PermissionRequest(
-                id: .init(agentID: agent, requestID: id, serverId: host), tool: WatchTimeline.summary(name, limit: 80),
-                title: WatchTimeline.summary(request["title"]?.string ?? name, limit: 120),
-                prompt: request["description"]?.string.map { WatchTimeline.summary($0, limit: 300) },
+                id: .init(agentID: agent, requestID: id, serverId: host), tool: name,
+                title: title, prompt: details.isEmpty ? nil : details.joined(separator: "\n\n"),
                 hostLabel: payload["hostLabel"]?.string
             )
         }

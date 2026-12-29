@@ -23,7 +23,16 @@ Rendered previews of the Agent list and chat with sample data.
 - Load chat history on demand and open recent chats from memory. ETag/304 responses skip unchanged data, and polling pauses when the always-on display dims.
 - Local Node.js 22 gateway with zero npm dependencies.
 
-## Architecture
+## Private gateway over a VPN
+
+The Watch can use the paired iPhone's VPN when watchOS routes requests through the phone. Keep the iPhone nearby and connected to the VPN. Test on a physical Watch. Direct Watch Wi-Fi and cellular connections may have no route to the private host.
+
+1. Generate a token as shown in Quick Start. Before starting Node, set `PASEO_GATEWAY_HOST` to the server's VPN address and `PASEO_GATEWAY_PEM` to a file containing the server certificate and private key. Only the gateway user should be able to read this file. The certificate must cover the VPN address. Without the PEM file setting the gateway uses HTTP.
+2. Start `node Gateway/server.mjs`. Skip the public tunnel. Set `PASEO_WATCH_GATEWAY_URL` to the private HTTPS URL including the port, and set `PASEO_WATCH_GATEWAY_TOKEN` in an unshared scheme.
+3. For a self-signed certificate, also set `PASEO_WATCH_GATEWAY_CERT` to the output of `openssl x509 -in cert.pem -outform DER | openssl base64 -A`. Use only the public certificate. The Watch validates the host and requires that exact certificate. Provision it again when renewing the certificate.
+4. If watchOS returns `-1200` for the pinned self-signed certificate, add an App Transport Security exception in the Watch app's local Info.plist. Under `NSAppTransportSecurity → NSExceptionDomains`, set `NSExceptionAllowsInsecureHTTPLoads` to `YES` for the single VPN address without its port. This allows the app to use its own trust check for that address. The pinned client still requires HTTPS. Keep this device-specific setting out of Git.
+
+## Public tunnel architecture
 
 ```text
 Apple Watch -- HTTPS + Bearer token --> Public HTTPS tunnel

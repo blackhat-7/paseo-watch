@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 public struct TimelineCursor: Codable, Equatable, Sendable {
     public let epoch: String
@@ -106,10 +107,12 @@ public struct GatewayHTTPClient: GatewayClient {
 
     private let config: GatewayConfig
     private let session: URLSession
-    private let delegate = RejectRedirects()
+    private let delegate: GatewayDelegate
 
     public init(config: GatewayConfig, session: URLSession? = nil) {
         self.config = config
+        let delegate = GatewayDelegate(certificate: config.certificate)
+        self.delegate = delegate
         if let session {
             self.session = session
         } else {
@@ -120,7 +123,7 @@ public struct GatewayHTTPClient: GatewayClient {
             configuration.urlCache = nil
             configuration.httpShouldSetCookies = false
             configuration.urlCredentialStorage = nil
-            self.session = URLSession(configuration: configuration)
+            self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         }
     }
 
@@ -232,7 +235,32 @@ public struct GatewayHTTPClient: GatewayClient {
     }
 }
 
-private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+private final class GatewayDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private let certificate: Data?
+
+    init(certificate: Data?) {
+        self.certificate = certificate
+    }
+
+    func urlSession(
+        _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let certificate, challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            return completionHandler(.performDefaultHandling, nil)
+        }
+        guard let trust = challenge.protectionSpace.serverTrust,
+              let pinned = SecCertificateCreateWithData(nil, certificate as CFData),
+              SecTrustSetAnchorCertificates(trust, [pinned] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil),
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf = chain.first, CFEqual(leaf, pinned) else {
+            return completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void

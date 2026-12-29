@@ -7,6 +7,8 @@ final class GatewayTests: XCTestCase {
         let token = "local-test-token-0123456789"
         XCTAssertThrowsError(try GatewayConfig(baseURL: XCTUnwrap(URL(string: "http://example.com")), token: token))
         XCTAssertThrowsError(try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://example.com")), token: "too-short"))
+        XCTAssertThrowsError(try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://example.com")),
+                                               token: token, certificate: Data("invalid".utf8)))
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "http://127.0.0.1:6789")), token: token)
         XCTAssertEqual(try JSONDecoder().decode(GatewayConfig.self, from: JSONEncoder().encode(config)), config)
         let client = GatewayHTTPClient(config: config)
@@ -55,6 +57,8 @@ final class GatewayTests: XCTestCase {
         try await wait { store.isConnected }
         XCTAssertEqual(store.agents.map(\.id), ["a"])
         XCTAssertEqual(store.permissions.first?.id.requestID, "p")
+        XCTAssertEqual(store.permissions.first?.title, GatewayMock.title)
+        XCTAssertEqual(store.permissions.first?.prompt, GatewayMock.reason)
         store.openTimeline(agentId: "a")
         try await wait { store.messages.first?.text == "Projected reply" }
         await store.loadWorkspaces()
@@ -425,9 +429,15 @@ private actor GatewayMock: GatewayClient {
         return .modified(result, etag: etag)
     }
 
+    static let title = "Run command: echo " + String(repeating: "abc", count: 80)
+    static let reason = String(repeating: "reason ", count: 60) + "end"
+
     private var pendingRequests: PaseoWireMessages.Value {
         .array(pending ? [.object([
-            "agentId": .string("a"), "request": .object(["id": .string("p"), "name": .string("Shell")]),
+            "agentId": .string("a"), "request": .object([
+                "id": .string("p"), "name": .string("Shell"),
+                "title": .string(Self.title), "description": .string(Self.reason),
+            ]),
         ])] : [])
     }
     var archived = false

@@ -4,8 +4,9 @@ import Security
 public struct GatewayConfig: Codable, Equatable, Sendable {
     public let baseURL: URL
     public let token: String
+    public let certificate: Data?
 
-    public init(baseURL: URL, token: String) throws {
+    public init(baseURL: URL, token: String, certificate: Data? = nil) throws {
         guard let components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               let host = components.host?.lowercased(), !host.isEmpty,
               components.scheme == "https" ||
@@ -15,6 +16,12 @@ public struct GatewayConfig: Codable, Equatable, Sendable {
               token.utf8.count >= 16, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw GatewayConfigStore.ConfigError.invalid
         }
+        if let certificate {
+            guard components.scheme == "https", SecCertificateCreateWithData(nil, certificate as CFData) != nil else {
+                throw GatewayConfigStore.ConfigError.invalid
+            }
+        }
+        self.certificate = certificate
         self.baseURL = baseURL
         self.token = token
     }
@@ -22,7 +29,8 @@ public struct GatewayConfig: Codable, Equatable, Sendable {
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(baseURL: values.decode(URL.self, forKey: .baseURL),
-                      token: values.decode(String.self, forKey: .token))
+                      token: values.decode(String.self, forKey: .token),
+                      certificate: values.decodeIfPresent(Data.self, forKey: .certificate))
     }
 }
 
@@ -47,9 +55,13 @@ public struct GatewayConfigStore: GatewayConfigurationStorage {
     public func load() throws -> GatewayConfig? {
         let url = environment["PASEO_WATCH_GATEWAY_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = environment["PASEO_WATCH_GATEWAY_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if url?.isEmpty == false || token?.isEmpty == false {
+        let certificate = try environment["PASEO_WATCH_GATEWAY_CERT"].map {
+            guard let data = Data(base64Encoded: $0) else { throw ConfigError.invalid }
+            return data
+        }
+        if url?.isEmpty == false || token?.isEmpty == false || certificate != nil {
             guard let url, let base = URL(string: url), let token else { throw ConfigError.invalid }
-            let config = try GatewayConfig(baseURL: base, token: token)
+            let config = try GatewayConfig(baseURL: base, token: token, certificate: certificate)
             if (try? loadSaved()) != config { try? save(config) }
             return config
         }

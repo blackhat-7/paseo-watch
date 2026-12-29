@@ -20,6 +20,8 @@ struct PermissionSheetView: View {
                     Text(description).font(.footnote)
                 }
             }
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
             Button("Allow") { submit(.allow) }
                 .disabled(submitting || !store.isConnected)
             Button("Deny", role: .destructive) { submit(.deny) }
