@@ -9,22 +9,6 @@ struct AgentListView: View {
 
     var body: some View {
         List {
-            HStack(spacing: 5) {
-                Circle().fill(connectionColor).frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text("HTTPS · " + connectionLabel)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Button {
-                    Task { await store.refreshAgents() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .accessibilityLabel("Refresh connection")
-                }
-                .buttonStyle(.borderless)
-            }
-            .font(.caption2)
-
             if !store.permissions.isEmpty {
                 Button(action: showPermission) {
                     Label("Approvals (\(store.permissions.count))", systemImage: "hand.raised.fill")
@@ -43,8 +27,12 @@ struct AgentListView: View {
                     .font(.caption2)
             case .failed(let message):
                 Text(message).font(.footnote)
-            case .connecting, .connected:
-                EmptyView()
+            case .connecting:
+                ProgressView("Connecting…")
+            case .connected:
+                if store.agents.isEmpty {
+                    Text("No agents yet.").foregroundStyle(.secondary)
+                }
             }
 
             let attention = store.attentionAgents
@@ -103,23 +91,4 @@ struct AgentListView: View {
             }
         }
     }
-
-    private var connectionLabel: String {
-        switch store.state {
-        case .connected: store.onlineHostCount > 1 ? "\(store.onlineHostCount) Hosts" : "Online"
-        case .connecting: "Connecting"
-        case .failed: "Offline"
-        case .unconfigured: "Not configured"
-        }
-    }
-
-    private var connectionColor: Color {
-        switch store.state {
-        case .connected: .green
-        case .connecting: .yellow
-        case .failed: .red
-        case .unconfigured: .gray
-        }
-    }
-
 }
