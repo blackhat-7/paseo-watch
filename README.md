@@ -16,7 +16,7 @@ Rendered previews of the Agent list and chat with sample data.
 
 - Watch-only app (`WKWatchOnly`) for watchOS 10 or later.
 - A live agent list with status indicators and a green unread dot when an agent finishes.
-- Start agents, dictate prompts and follow-ups, or send **Continue** and **Commit** with one tap.
+- Start agents and type or dictate prompts and follow-ups.
 - Read replies with native Markdown rendering. Swipe left to archive an agent.
 - Review permission requests from the list or chat and tap **Allow** or **Deny**.
 - Launch Paseo from circular, corner, inline, and rectangular WidgetKit complications. The rectangular widget also works in Smart Stack.

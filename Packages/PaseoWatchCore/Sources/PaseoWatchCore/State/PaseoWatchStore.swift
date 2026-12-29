@@ -57,7 +57,7 @@ public final class PaseoWatchStore {
         gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) },
         idleSnapshotInterval: Duration = .seconds(15),
         runningSnapshotInterval: Duration = .seconds(8),
-        timelineInterval: Duration = .seconds(4),
+        timelineInterval: Duration = .seconds(2),
         preferences: UserDefaults = .standard
     ) {
         self.preferences = preferences
@@ -624,7 +624,8 @@ public final class PaseoWatchStore {
         guard isForeground, let id = activeAgentID, let gateway, isConnected else { return }
         let token = generation
         let selection = timelineSelection
-        let interval = timelineInterval
+        let activeInterval = timelineInterval
+        let quietInterval = runningSnapshotInterval
         timelineTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -637,14 +638,15 @@ public final class PaseoWatchStore {
                         if let requests = page.permissions { self.applyPermissions(requests) }
                         self.updateAgentStatus(page.status, agentId: id)
                     }
-                    guard self.entries.contains(where: { $0.hostID == id && $0.isRunning }) else { break }
                 } catch {
                     guard let self, self.generation == token, self.timelineSelection == selection,
                           !Task.isCancelled else { return }
                     if self.messages.isEmpty { self.actionError = self.errorMessage(error) }
                     if !self.entries.contains(where: { $0.hostID == id && $0.isRunning }) { break }
                 }
-                do { try await Task.sleep(for: interval) } catch { return }
+                // A new turn can start on the desktop while the Watch is still showing this chat.
+                let running = self?.entries.contains { $0.hostID == id && $0.isRunning } == true
+                do { try await Task.sleep(for: running ? activeInterval : quietInterval) } catch { return }
             }
             if let self, self.generation == token, self.timelineSelection == selection { self.timelineTask = nil }
         }

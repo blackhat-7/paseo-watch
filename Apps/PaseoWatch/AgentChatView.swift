@@ -8,7 +8,10 @@ struct AgentChatView: View {
     let title: String
 
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
-    @State private var draft = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var following = true
+    @State private var scrolling = false
+    @State private var unsent = ""
     @State private var isSending = false
 
     private var isRunning: Bool {
@@ -32,117 +35,174 @@ struct AgentChatView: View {
 
     var body: some View {
         ScrollViewReader { scroll in
-            List {
-                if store.hasOlderMessages {
-                    Button {
-                        Task { await store.loadOlderMessages(agentId: agentID, serverId: serverId) }
-                    } label: {
-                        if store.isLoadingOlderMessages {
-                            Text("Loading…").font(.caption2)
-                        } else {
-                            Label("Older messages", systemImage: "arrow.up")
-                                .font(.caption2)
-                        }
-                    }
-                    .disabled(store.isLoadingOlderMessages)
+            transcript
+                .safeAreaInset(edge: .bottom, spacing: 3) {
+                    controls(scroll)
                 }
-                ForEach(chatMessages) { message in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(label(for: message.role))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        if message.role == .assistant || message.role == .user {
-                            MarkdownMessage(text: message.text)
-                        } else {
-                            Text(verbatim: message.text).font(.footnote)
+                .onChange(of: chatMessages) { previous, messages in
+                    guard !scrolling else { return }
+                    if let first = previous.first, first.id != messages.first?.id,
+                       messages.contains(where: { $0.id == first.id }) {
+                        scroll.scrollTo(first.id, anchor: .top)
+                    } else if following, messages.last != previous.last {
+                        let animate = !reduceMotion && !previous.isEmpty && previous.last?.id != messages.last?.id
+                        withAnimation(animate ? .easeOut(duration: 0.2) : nil) {
+                            scroll.scrollTo("latest", anchor: .bottom)
                         }
                     }
                 }
-
-                if let replyStatus {
-                    HStack(alignment: .center, spacing: 6) {
-                        if !isLuminanceReduced {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .accessibilityHidden(true)
-                        }
-                        Text(verbatim: replyStatus)
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .padding(8)
-                    .background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor.opacity(0.65))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .combine)
-                } else if chatMessages.isEmpty {
-                    Text("No recent messages.").foregroundStyle(.secondary)
+                .onChange(of: replyStatus) { _, _ in
+                    if following && !scrolling { scroll.scrollTo("latest", anchor: .bottom) }
                 }
-
-                Color.clear.frame(height: 1).id("latest")
-                    .accessibilityHidden(true)
-
-                Section {
-                    TextField("Type or dictate…", text: $draft)
-                        .onSubmit { send(draft, clearDraft: true) }
-                    Button("Continue") { send("Continue") }
-                    Button("Commit") { send("commit") }
-                }
-                .disabled(!store.isConnected || isSending)
-
-                if isRunning {
-                    Button(role: .destructive) {
-                        Task { await store.stopAgent(agentId: agentID, serverId: serverId) }
-                    } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                    }
-                    .tint(.red)
-                    .disabled(!store.isConnected)
-                }
-            }
-            .onChange(of: isSending) { _, sending in
-                if sending { scroll.scrollTo("latest", anchor: .bottom) }
-            }
-            .onChange(of: chatMessages) { previous, messages in
-                if let first = previous.first, first.id != messages.first?.id,
-                   previous.last?.id == messages.last?.id {
-                    scroll.scrollTo(first.id, anchor: .top)
-                } else if !messages.isEmpty {
-                    scroll.scrollTo("latest", anchor: .bottom)
-                }
-            }
         }
         .navigationTitle(title)
-        .toolbar {
-            if isRunning {
-                ToolbarItem(placement: .primaryAction) {
-                    Circle()
-                        .fill(.green)
-                        .frame(width: 6, height: 6)
-                        .accessibilityLabel("Replying")
-                }
-            }
-        }
         .task { store.openTimeline(agentId: agentID, serverId: serverId) }
         .onDisappear { store.closeTimeline(agentId: agentID, serverId: serverId) }
     }
 
-    private func label(for role: TimelinePreview.Role) -> String {
-        switch role {
-        case .user: "You"
-        case .assistant: "Assistant"
-        case .tool: "Tool"
-        case .error: "Error"
+    @ViewBuilder
+    private var transcript: some View {
+        if #available(watchOS 11, *) {
+            messages
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .onScrollPhaseChange { _, phase, context in
+                    switch phase {
+                    case .tracking, .interacting, .decelerating:
+                        scrolling = true
+                    case .idle where scrolling:
+                        scrolling = false
+                        let geometry = context.geometry
+                        following = geometry.contentSize.height - geometry.visibleRect.maxY <= 12
+                    default: break
+                    }
+                }
+        } else {
+            messages.defaultScrollAnchor(.bottom)
         }
     }
 
-    private func send(_ text: String, clearDraft: Bool = false) {
+    private var messages: some View {
+        ScrollView {
+            LazyVStack(spacing: 7) {
+                if store.hasOlderMessages {
+                    Button {
+                        following = false
+                        Task { await store.loadOlderMessages(agentId: agentID, serverId: serverId) }
+                    } label: {
+                        Label(store.isLoadingOlderMessages ? "Loading…" : "Older messages", systemImage: "arrow.up")
+                            .font(.caption2)
+                    }
+                    .disabled(store.isLoadingOlderMessages)
+                }
+                ForEach(chatMessages) { message in
+                    bubble(message)
+                }
+                if let replyStatus {
+                    HStack(spacing: 6) {
+                        if !isLuminanceReduced {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        }
+                        Text(verbatim: replyStatus).lineLimit(1)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                } else if chatMessages.isEmpty {
+                    Text("No recent messages.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Color.clear.frame(height: 1).id("latest").accessibilityHidden(true)
+            }
+            .padding(.horizontal, 3)
+        }
+    }
+
+    private func bubble(_ message: TimelinePreview) -> some View {
+        let mine = message.role == .user
+        return Group {
+            if message.role == .error {
+                Text(verbatim: message.text).font(.footnote).foregroundStyle(.red)
+            } else {
+                MarkdownMessage(text: message.text)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(mine ? Color.blue.gradient : Color(white: 0.16).gradient,
+                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .padding(mine ? .leading : .trailing, 9)
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel((mine ? "You. " : "Agent. ") + message.text)
+    }
+
+    private func controls(_ scroll: ScrollViewProxy) -> some View {
+        HStack(spacing: 6) {
+            if !following {
+                Button {
+                    following = true
+                    withAnimation(reduceMotion ? nil : .snappy) {
+                        scroll.scrollTo("latest", anchor: .bottom)
+                    }
+                } label: {
+                    Image(systemName: "arrow.down").frame(width: 40, height: 40)
+                }
+                .accessibilityLabel("Jump to latest")
+                .chatButton(.secondary)
+            }
+            if unsent.isEmpty {
+                TextFieldLink(prompt: Text("Reply")) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform")
+                        if following || !isRunning { Text("Reply").lineLimit(1) }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                } onSubmit: { send($0) }
+                .accessibilityLabel("Reply")
+                .accessibilityHint("Type or dictate a message")
+                .chatButton(.blue)
+                .disabled(isSending || !store.isConnected)
+            } else {
+                TextField("Reply", text: $unsent)
+                    .onSubmit { send(unsent) }
+                    .disabled(isSending || !store.isConnected)
+            }
+            if isRunning {
+                Button(role: .destructive) {
+                    Task { await store.stopAgent(agentId: agentID, serverId: serverId) }
+                } label: {
+                    Image(systemName: "stop.fill").frame(width: 40, height: 40)
+                }
+                .accessibilityLabel("Stop agent")
+                .chatButton(.red)
+                .disabled(!store.isConnected)
+            }
+        }
+        .font(.footnote.weight(.semibold))
+        .padding(.horizontal, 6)
+        .animation(reduceMotion ? nil : .snappy, value: isRunning)
+        .animation(reduceMotion ? nil : .snappy, value: following)
+    }
+
+    private func send(_ text: String) {
         guard !isSending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         isSending = true
         Task {
-            defer { isSending = false }
-            if await store.sendMessage(agentId: agentID, serverId: serverId, text: text), clearDraft, draft == text { draft = "" }
+            let sent = await store.sendMessage(agentId: agentID, serverId: serverId, text: text)
+            unsent = sent ? "" : text
+            isSending = false
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func chatButton(_ tint: Color) -> some View {
+        if #available(watchOS 26, *) {
+            buttonStyle(.plain).foregroundStyle(.white).contentShape(Capsule())
+                .glassEffect(.regular.tint(tint.opacity(0.75)).interactive(), in: .capsule)
+        } else {
+            buttonStyle(.plain).foregroundStyle(.white).contentShape(Capsule()).background(tint, in: Capsule())
         }
     }
 }

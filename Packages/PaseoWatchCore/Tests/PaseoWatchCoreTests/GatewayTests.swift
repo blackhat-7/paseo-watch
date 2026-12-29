@@ -221,6 +221,22 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenChatPicksUpNewMessagesAfterAnIdleTurn() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-open-chat")
+        let mock = GatewayMock()
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    runningSnapshotInterval: .milliseconds(25))
+        defer { store.disconnect() }
+        store.becameActive()
+        try await wait { store.isConnected }
+        store.openTimeline(agentId: "a")
+        try await wait { store.messages.last?.text == "Latest" }
+        await mock.setReply("Sent from the desktop")
+        try await wait { store.messages.last?.text == "Sent from the desktop" }
+    }
+
+    @MainActor
     func testChatUsesTimelineOnlyAndPausesWhenScreenDims() async throws {
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
                                        token: "test-token-chat-polling")
@@ -454,6 +470,8 @@ private actor GatewayMock: GatewayClient {
     var operations: [String] = []
     var pending = true
     var timelineStatus = "idle"
+    private var reply = "Latest"
+    func setReply(_ text: String) { reply = text }
     var snapshotStatus = "idle"
     var updatedAt: String?
 
@@ -467,7 +485,7 @@ private actor GatewayMock: GatewayClient {
     func conditionalRequest(_ operation: GatewayRequest, ifNoneMatch: String?) async throws
         -> GatewayConditionalResponse<Object> {
         let result = try await request(operation)
-        let etag = "mock-\(pending)-\(timelineStatus)-\(snapshotStatus)-\(updatedAt ?? "")-\(archived)"
+        let etag = "mock-\(pending)-\(timelineStatus)-\(snapshotStatus)-\(updatedAt ?? "")-\(archived)-\(reply)"
         if etag == ifNoneMatch {
             operations.append("304")
             return .notModified
@@ -516,7 +534,7 @@ private actor GatewayMock: GatewayClient {
             return [
                 "agentId": .string("a"), "status": .string(timelineStatus),
                 "permissions": pendingRequests,
-                "entries": .array(cursor == nil ? [entry(3, "Projected reply"), entry(4, "Latest")] :
+                "entries": .array(cursor == nil ? [entry(3, "Projected reply"), entry(4, reply)] :
                     [entry(1, "First"), entry(3, "Duplicate")]),
                 "hasOlder": .bool(cursor == nil),
                 "oldestCursor": .object(["epoch": .string("e"), "seq": .integer(cursor == nil ? 3 : 1)]),
