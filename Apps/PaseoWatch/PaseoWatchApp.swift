@@ -17,8 +17,8 @@ struct PaseoWatchApp: App {
                     GatewayView(store: pc, name: "Agents")
                 } else {
                     List {
-                        HostLink(name: "PC", icon: "desktopcomputer", store: pc)
-                        HostLink(name: "Mac", icon: "laptopcomputer", store: mac)
+                        HostLink(name: "PC", icon: "desktopcomputer", tint: .cyan, store: pc)
+                        HostLink(name: "Mac", icon: "laptopcomputer", tint: .indigo, store: mac)
                     }
                     .navigationTitle("Computers")
                     .refreshable {
@@ -41,32 +41,55 @@ struct PaseoWatchApp: App {
 private struct HostLink: View {
     let name: String
     let icon: String
+    let tint: Color
     let store: PaseoWatchStore
 
     var body: some View {
         NavigationLink {
             GatewayView(store: store, name: name)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .foregroundStyle(store.isConnected ? Color.green : .secondary)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(tint.gradient, in: Circle())
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(name).font(.headline)
-                    Group {
-                        switch store.state {
-                        case .connected:
-                            Text("Online · \(store.agents.count) agents")
-                            if !store.permissions.isEmpty {
-                                Text("Approvals (\(store.permissions.count))").foregroundStyle(.orange)
-                            }
-                        case .connecting: Text("Connecting…")
-                        case .failed: Text("Offline")
-                        case .unconfigured: Text("Not configured")
-                        }
+                    Text(name).font(.system(.headline, design: .rounded))
+                    status.font(.caption2).foregroundStyle(.secondary)
+                    if store.isConnected && !store.permissions.isEmpty {
+                        Label("Approvals (\(store.permissions.count))", systemImage: "hand.raised.fill")
+                            .font(.caption2).foregroundStyle(.orange)
                     }
-                    .font(.caption2)
                 }
             }
+            .padding(.vertical, 5)
+            .accessibilityElement(children: .combine)
+        }
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LinearGradient(colors: [tint.opacity(0.22), Color(white: 0.105)],
+                                     startPoint: .leading, endPoint: .trailing))
+        )
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        switch store.state {
+        case .connecting:
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Connecting")
+            }
+        case .connected:
+            HStack(spacing: 5) {
+                Circle().fill(.mint).frame(width: 6, height: 6)
+                Text("\(store.agents.count) agents").monospacedDigit()
+            }
+            .accessibilityLabel("Online, \(store.agents.count) agents")
+        case .failed: Text("Offline")
+        case .unconfigured: Text("Setup needed")
         }
     }
 }

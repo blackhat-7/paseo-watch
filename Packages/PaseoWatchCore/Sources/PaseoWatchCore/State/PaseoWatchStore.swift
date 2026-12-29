@@ -7,7 +7,7 @@ public final class PaseoWatchStore {
         case unconfigured, connecting, connected(serverId: String), failed(message: String)
     }
 
-    public private(set) var state: ConnectionState = .unconfigured
+    public private(set) var state: ConnectionState = .connecting
     public private(set) var messages: [TimelinePreview] = []
     public private(set) var hasOlderMessages = false
     public private(set) var isLoadingOlderMessages = false
@@ -203,7 +203,7 @@ public final class PaseoWatchStore {
             state = .connecting
             refreshVisiblePage()
         } catch {
-            state = .failed(message: "Could not load or save HTTPS Gateway settings.")
+            state = .failed(message: "Couldn’t open the saved connection. Unlock your Watch and try again.")
         }
     }
 

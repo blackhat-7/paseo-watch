@@ -3,6 +3,24 @@ import XCTest
 @testable import PaseoWatchCore
 
 final class GatewayTests: XCTestCase {
+    @MainActor
+    func testLaunchWaitsForSavedSettingsBeforeShowingSetup() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://desktop.example")),
+                                       token: "test-desktop-credential")
+        let mock = GatewayMock()
+        let saved = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock })
+        let empty = PaseoWatchStore(gatewayStorage: ConfigFixture(config: nil))
+        defer { saved.disconnect(); empty.disconnect() }
+
+        XCTAssertEqual(saved.state, .connecting)
+        XCTAssertEqual(empty.state, .connecting)
+        saved.becameActive()
+        empty.becameActive()
+        XCTAssertEqual(empty.state, .unconfigured)
+        await saved.refreshAgents()
+        XCTAssertTrue(saved.isConnected)
+    }
+
     func testSeparateGatewayCredentials() throws {
         let environment = [
             "PASEO_WATCH_GATEWAY_URL": "https://desktop.example",
@@ -484,7 +502,7 @@ final class GatewayTests: XCTestCase {
 }
 
 private struct ConfigFixture: GatewayConfigurationStorage {
-    let config: GatewayConfig
+    let config: GatewayConfig?
     func load() -> GatewayConfig? { config }
 }
 

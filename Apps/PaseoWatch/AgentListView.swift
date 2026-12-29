@@ -23,8 +23,18 @@ struct AgentListView: View {
 
             switch store.state {
             case .unconfigured:
-                Text("Set PASEO_WATCH_GATEWAY_URL and PASEO_WATCH_GATEWAY_TOKEN in your local Xcode scheme.")
-                    .font(.caption2)
+                VStack(spacing: 6) {
+                    Image(systemName: "applewatch")
+                        .font(.title)
+                        .foregroundStyle(.cyan.gradient)
+                    Text("Connect Paseo").font(.headline)
+                    Text("Finish setup on your Mac to see your agents.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
             case .failed(let message):
                 Text(message).font(.footnote)
             case .connecting:
