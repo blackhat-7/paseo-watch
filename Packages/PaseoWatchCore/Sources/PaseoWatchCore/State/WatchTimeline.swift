@@ -7,19 +7,38 @@ enum WatchTimeline {
             guard let entry = entry.object, let item = entry["item"]?.object else { return nil }
             let role: TimelinePreview.Role
             let text: String?
+            var detail: String?
+            let kind = item["kind"]?.string
+            let status = item["status"]?.string
             switch item["type"]?.string {
             case "user_message": role = .user; text = item["text"]?.string
             case "assistant_message": role = .assistant; text = item["text"]?.string
             case "error": role = .error; text = summary(item["message"]?.string ?? "Agent error")
-            case "tool_call" where item["status"]?.string == "running":
-                role = .tool; text = "Running " + summary(item["name"]?.string ?? "tool")
+            case "thinking": role = .thinking; text = "Thinking"
+            case "tool_call":
+                role = .tool
+                let name = item["name"]?.string ?? "Tool"
+                let value = item["text"]?.string
+                switch kind {
+                case "shell":
+                    text = value ?? name
+                    detail = item["exitCode"]?.integer.map { "Exit code \($0)" }
+                case "edit", "write", "read":
+                    let file = value?.split(separator: "/").last.map(String.init) ?? name
+                    text = "\(kind?.capitalized ?? name) \(file)"
+                    detail = [value, item["diff"]?.string].compactMap { $0 }.joined(separator: "\n\n")
+                case "search": text = "Search " + (value ?? name)
+                default: text = value ?? (status == "running" ? "Running " + name : name)
+                }
             default: return nil
             }
             guard let text, !text.isEmpty else { return nil }
-            let sequence = entry["seqEnd"]?.integer
+            // The end advances while a command runs or a reply streams.
+            let sequence = entry["seqStart"]?.integer ?? entry["seqEnd"]?.integer
             let id = sequence.map { "history-\($0)" } ?? "page-\(index)"
             let prefix = String(text.prefix(12_000))
-            return TimelinePreview(id: id, role: role, text: prefix == text ? text : prefix + "\n…", sequence: sequence)
+            return TimelinePreview(id: id, role: role, text: prefix == text ? text : prefix + "\n…",
+                                   sequence: sequence, status: status, detail: detail, kind: kind)
         })
     }
 

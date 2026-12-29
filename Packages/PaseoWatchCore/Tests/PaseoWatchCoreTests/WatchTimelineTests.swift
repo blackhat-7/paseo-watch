@@ -2,6 +2,24 @@ import XCTest
 @testable import PaseoWatchCore
 
 final class WatchTimelineTests: XCTestCase {
+    func testActivityShowsCommandsAndEditsWithStableIdentity() {
+        let rows = WatchTimeline.project(["entries": .array([
+            .object(["seqStart": .integer(1), "seqEnd": .integer(2), "item": .object([
+                "type": .string("tool_call"), "kind": .string("shell"), "text": .string("git status"),
+                "status": .string("completed"), "exitCode": .integer(0),
+            ])]),
+            .object(["seqStart": .integer(3), "item": .object([
+                "type": .string("tool_call"), "kind": .string("edit"), "text": .string("/tmp/file.swift"),
+                "status": .string("running"), "diff": .string("+new line"),
+            ])]),
+            .object(["seqStart": .integer(4), "item": .object(["type": .string("thinking")])]),
+        ])])
+        XCTAssertEqual(rows.map(\.id), ["history-1", "history-3", "history-4"])
+        XCTAssertEqual(rows.map(\.text), ["git status", "Edit file.swift", "Thinking"])
+        XCTAssertEqual(rows.map(\.status), ["completed", "running", nil])
+        XCTAssertEqual(rows.map(\.detail), ["Exit code 0", "/tmp/file.swift\n\n+new line", nil])
+    }
+
     func testProjectedMessagesRetainMarkdownAndStableIDs() {
         let text = "# Heading\n\n**Bold**, *italic*, and `code`."
         let rows = WatchTimeline.project(["entries": .array([

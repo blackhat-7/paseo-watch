@@ -11,35 +11,41 @@ struct AgentChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var following = true
     @State private var scrolling = false
+    @State private var expandedActivity: String?
     @State private var unsent = ""
     @State private var isSending = false
+    private let controlHeight: CGFloat = 40
 
     private var isRunning: Bool {
         store.agents.first(where: { $0.hostID == .init(serverId: serverId, resourceId: agentID) })?.isRunning == true
     }
 
-    private var chatMessages: [TimelinePreview] {
-        store.messages.filter { $0.role != .tool }
-    }
-
     private var replyStatus: String? {
         if isSending { return "Sending…" }
         guard isRunning else { return nil }
-        if let tool = store.messages.last(where: { $0.role == .tool }) {
-            let prefix = "Running "
-            let name = tool.text.hasPrefix(prefix) ? String(tool.text.dropFirst(prefix.count)) : tool.text
-            return "Running " + name + "…"
-        }
-        return "Replying…"
+        let last = store.messages.last
+        if last?.role == .thinking || last?.status == "running" { return nil }
+        return last?.role == .tool ? "Working…" : "Replying…"
     }
 
     var body: some View {
         ScrollViewReader { scroll in
             transcript
-                .safeAreaInset(edge: .bottom, spacing: 3) {
-                    controls(scroll)
+                .toolbar {
+                    if !following {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                following = true
+                                withAnimation(reduceMotion ? nil : .snappy) {
+                                    scroll.scrollTo("latest", anchor: .bottom)
+                                }
+                            } label: {
+                                Label("Jump to latest", systemImage: "arrow.down").labelStyle(.iconOnly)
+                            }
+                        }
+                    }
                 }
-                .onChange(of: chatMessages) { previous, messages in
+                .onChange(of: store.messages) { previous, messages in
                     guard !scrolling else { return }
                     if let first = previous.first, first.id != messages.first?.id,
                        messages.contains(where: { $0.id == first.id }) {
@@ -72,7 +78,8 @@ struct AgentChatView: View {
                     case .idle where scrolling:
                         scrolling = false
                         let geometry = context.geometry
-                        following = geometry.contentSize.height - geometry.visibleRect.maxY <= 12
+                        // The last message is just above the action row.
+                        following = geometry.contentSize.height - geometry.visibleRect.maxY <= controlHeight + 12
                     default: break
                     }
                 }
@@ -94,8 +101,11 @@ struct AgentChatView: View {
                     }
                     .disabled(store.isLoadingOlderMessages)
                 }
-                ForEach(chatMessages) { message in
-                    bubble(message)
+                ForEach(store.messages) { message in
+                    switch message.role {
+                    case .tool, .thinking: activity(message)
+                    case .assistant, .user, .error: bubble(message)
+                    }
                 }
                 if let replyStatus {
                     HStack(spacing: 6) {
@@ -108,12 +118,68 @@ struct AgentChatView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 8)
-                } else if chatMessages.isEmpty {
+                } else if store.messages.isEmpty {
                     Text("No recent messages.").font(.footnote).foregroundStyle(.secondary)
                 }
                 Color.clear.frame(height: 1).id("latest").accessibilityHidden(true)
+                controls
             }
             .padding(.horizontal, 3)
+        }
+    }
+
+    private func activity(_ item: TimelinePreview) -> some View {
+        let expanded = expandedActivity == item.id
+        let thinking = item.role == .thinking
+        let active = isRunning && (item.status == "running" || (thinking && item.id == store.messages.last?.id))
+        return Button {
+            if !expanded { following = false }
+            withAnimation(reduceMotion ? nil : .snappy) {
+                expandedActivity = expanded ? nil : item.id
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Image(systemName: activityIcon(item))
+                        .foregroundStyle(thinking ? Color.purple : .cyan)
+                    Text(verbatim: thinking && !active ? "Thought" : item.text)
+                        .fontDesign(item.kind == "shell" ? .monospaced : .default)
+                        .lineLimit(expanded ? nil : 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if active {
+                        ProgressView().controlSize(.mini)
+                    } else if item.status == "failed" {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                    } else if item.status == "canceled" {
+                        Image(systemName: "xmark.circle")
+                    } else if item.status == "completed" {
+                        Image(systemName: "checkmark").foregroundStyle(.green)
+                    }
+                }
+                if expanded {
+                    if let status = item.status { Text(status.capitalized).foregroundStyle(.secondary) }
+                    if let detail = item.detail { Text(verbatim: detail).fontDesign(.monospaced) }
+                }
+            }
+            .font(.caption2)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 6)
+            .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .disabled(thinking)
+        .accessibilityValue(item.status ?? "")
+    }
+
+    private func activityIcon(_ item: TimelinePreview) -> String {
+        if item.role == .thinking { return "sparkles" }
+        switch item.kind {
+        case "shell": return "terminal"
+        case "edit", "write": return "pencil"
+        case "read": return "doc"
+        case "search": return "magnifyingglass"
+        case "sub_agent": return "person.2"
+        default: return "wrench"
         }
     }
 
@@ -136,27 +202,15 @@ struct AgentChatView: View {
         .accessibilityLabel((mine ? "You. " : "Agent. ") + message.text)
     }
 
-    private func controls(_ scroll: ScrollViewProxy) -> some View {
+    private var controls: some View {
         HStack(spacing: 6) {
-            if !following {
-                Button {
-                    following = true
-                    withAnimation(reduceMotion ? nil : .snappy) {
-                        scroll.scrollTo("latest", anchor: .bottom)
-                    }
-                } label: {
-                    Image(systemName: "arrow.down").frame(width: 40, height: 40)
-                }
-                .accessibilityLabel("Jump to latest")
-                .chatButton(.secondary)
-            }
             if unsent.isEmpty {
                 TextFieldLink(prompt: Text("Reply")) {
                     HStack(spacing: 5) {
                         Image(systemName: "waveform")
-                        if following || !isRunning { Text("Reply").lineLimit(1) }
+                        Text("Reply").lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .frame(maxWidth: .infinity, minHeight: controlHeight)
                 } onSubmit: { send($0) }
                 .accessibilityLabel("Reply")
                 .accessibilityHint("Type or dictate a message")
@@ -171,7 +225,7 @@ struct AgentChatView: View {
                 Button(role: .destructive) {
                     Task { await store.stopAgent(agentId: agentID, serverId: serverId) }
                 } label: {
-                    Image(systemName: "stop.fill").frame(width: 40, height: 40)
+                    Image(systemName: "stop.fill").frame(width: controlHeight, height: controlHeight)
                 }
                 .accessibilityLabel("Stop agent")
                 .chatButton(.red)
@@ -181,7 +235,6 @@ struct AgentChatView: View {
         .font(.footnote.weight(.semibold))
         .padding(.horizontal, 6)
         .animation(reduceMotion ? nil : .snappy, value: isRunning)
-        .animation(reduceMotion ? nil : .snappy, value: following)
     }
 
     private func send(_ text: String) {

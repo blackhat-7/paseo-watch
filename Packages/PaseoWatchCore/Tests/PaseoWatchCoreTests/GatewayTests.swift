@@ -58,6 +58,16 @@ final class GatewayTests: XCTestCase {
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "http://127.0.0.1:6789")), token: token)
         XCTAssertEqual(try JSONDecoder().decode(GatewayConfig.self, from: JSONEncoder().encode(config)), config)
         let client = GatewayHTTPClient(config: config)
+        let model = try XCTUnwrap(AgentModel(.object([
+            "provider": .string("omp"), "model": .string("one/two"), "serverId": .string("laptop"),
+            "efforts": .array([.string("high")]),
+        ])))
+        let creation = try client.makeRequest(.create(workspaceId: "w", cwd: "/tmp/work", model: model, effort: "high", prompt: "hi"))
+        let creationBody = try JSONDecoder().decode(PaseoWireMessages.Object.self, from: XCTUnwrap(creation.httpBody))
+        XCTAssertEqual(creationBody["model"], .string("one/two"))
+        XCTAssertEqual(creationBody["provider"], .string("omp"))
+        XCTAssertEqual(creationBody["effort"], .string("high"))
+        XCTAssertEqual(creationBody["serverId"], .string("laptop"))
         let timeline = try client.makeRequest(.timeline(agentId: "id/with spaces"))
         XCTAssertEqual(timeline.url?.absoluteString, "http://127.0.0.1:6789/v1/agents/id%2Fwith%20spaces/timeline?limit=15")
         XCTAssertEqual(timeline.value(forHTTPHeaderField: "Authorization"), "Bearer " + token)
@@ -109,7 +119,15 @@ final class GatewayTests: XCTestCase {
         try await wait { store.messages.first?.text == "Projected reply" }
         await store.loadWorkspaces()
         XCTAssertEqual(store.workspaces.first?.id, "w")
-        let created = await store.createAgent(workspaceId: "w", provider: "codex", prompt: "hi")
+        let model = try XCTUnwrap(store.models.first)
+        XCTAssertEqual(model.id, "codex/example")
+        XCTAssertEqual(model.defaultEffort, "low")
+        let workspace = try XCTUnwrap(store.workspaces.first?.hostID)
+        let rejected = await store.createAgent(workspaceID: workspace, model: model, effort: "unsupported", prompt: "hi")
+        XCTAssertNil(rejected)
+        let created = await store.createAgent(workspaceID: workspace, model: model, effort: "high", prompt: "hi")
+        let chosen = await mock.chosenEffort
+        XCTAssertEqual(chosen, "high")
         XCTAssertEqual(created, "new")
         let sent = await store.sendMessage(agentId: "a", text: "hi")
         XCTAssertTrue(sent)
@@ -373,7 +391,12 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(store.agentGroups.first?.agents.map(\.serverId), ["air", "mini"])
         await store.loadWorkspaces()
         XCTAssertEqual(store.workspaces.count, 2)
-        let created = await store.createAgent(workspaceId: "w", serverId: "air", provider: "codex", prompt: "Run tests")
+        let choice = try XCTUnwrap(store.models.first)
+        let wrongHost = await store.createAgent(workspaceID: .init(serverId: "mini", resourceId: "w"),
+                                                model: choice, effort: nil, prompt: "Run tests")
+        XCTAssertNil(wrongHost)
+        let created = await store.createAgent(workspaceID: .init(serverId: "air", resourceId: "w"),
+                                              model: choice, effort: nil, prompt: "Run tests")
         XCTAssertEqual(created, "new")
         await mock.complete()
         await store.refreshAgents()
@@ -506,6 +529,7 @@ private actor GatewayMock: GatewayClient {
     }
     var archived = false
     var requestedCursor: TimelineCursor?
+    var chosenEffort: String?
 
     func setPending(_ pending: Bool) { self.pending = pending }
     private var offline = false
@@ -543,8 +567,12 @@ private actor GatewayMock: GatewayClient {
             operations.append("workspaces")
             return ["workspaces": .array([.object([
                 "id": .string("w"), "name": .string("Workspace"), "workspaceDirectory": .string("/tmp/work"),
+            ])]), "models": .array([.object([
+                "provider": .string("codex"), "model": .string("example"), "defaultEffort": .string("low"),
+                "efforts": .array([.string("low"), .string("high")]),
             ])])]
-        case .create:
+        case .create(_, _, _, let effort, _):
+            chosenEffort = effort
             operations.append("create")
             return ["agentId": .string("new"), "agent": .object(["id": .string("new")])]
         case .message: operations.append("message")
@@ -656,9 +684,10 @@ private actor MultiHostGatewayMock: GatewayClient {
             return ["workspaces": .array(["mini", "air"].map { host in
                 .object(["id": .string("w"), "serverId": .string(host),
                          "name": .string("Shared"), "cwd": .string("/tmp/work")])
-            })]
-        case .create(_, _, _, _, let host):
-            record("create", host)
+            }), "models": .array([.object(["serverId": .string("air"), "provider": .string("omp"),
+                                          "model": .string("one/two")])])]
+        case .create(_, _, let choice, _, _):
+            record("create", choice.serverId)
             return ["agentId": .string("new")]
         case .timeline(let agent, _, _, let host):
             record("timeline", host)

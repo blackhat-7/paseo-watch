@@ -21,6 +21,7 @@ public final class PaseoWatchStore {
     public private(set) var onlineHostCount = 0
     public private(set) var permissions: [PermissionRequest] = []
     public private(set) var workspaces: [WorkspaceSummary] = []
+    public private(set) var models: [AgentModel] = []
     public private(set) var isLoadingWorkspaces = false
     public private(set) var isCreatingAgent = false
     public private(set) var workspaceError: String?
@@ -240,6 +241,7 @@ public final class PaseoWatchStore {
         unreadCompletedAgentIDs = []
         permissions = []
         workspaces = []
+        models = []
         timelineCache = [:]
         timelineRecency = []
         olderRequest = nil
@@ -267,6 +269,7 @@ public final class PaseoWatchStore {
         do {
             let result = try await request(.workspaces(serverId: group?.serverId))
             guard let values = result["workspaces"]?.array else { throw GatewayHTTPClient.ClientError.invalidResponse }
+            models = result["models"]?.array?.compactMap(AgentModel.init) ?? []
             var seen = Set<HostResourceID>()
             workspaces = values.compactMap(\.object).compactMap(WorkspaceSummary.init).filter { seen.insert($0.hostID).inserted }
             // The workspace list is paged. An Agent can belong to a workspace beyond the first page.
@@ -287,27 +290,30 @@ public final class PaseoWatchStore {
         }
     }
 
-    public func createAgent(workspaceId: String, serverId: String? = nil, provider: String, prompt: String) async -> String? {
+    public func createAgent(workspaceID: HostResourceID, model: AgentModel, effort: String?, prompt: String) async -> String? {
         guard !isCreatingAgent else { return nil }
         agentCreationError = nil
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let workspace = workspaces.first(where: { $0.hostID == .init(serverId: serverId, resourceId: workspaceId) }) else {
-            agentCreationError = "Select a workspace and provider, then enter a task."
+        let workspaceId = workspaceID.resourceId
+        let serverId = workspaceID.serverId
+        guard !text.isEmpty, model.serverId == serverId, models.contains(model),
+              effort.map(model.efforts.contains) ?? true,
+              let workspace = workspaces.first(where: { $0.hostID == workspaceID }) else {
+            agentCreationError = "Select a workspace, model and valid effort, then enter a task."
             return nil
         }
         isCreatingAgent = true
         let token = generation
         defer { if token == generation { isCreatingAgent = false } }
         do {
-            let result = try await request(.create(workspaceId: workspaceId, cwd: workspace.cwd, provider: provider, prompt: text, serverId: serverId))
+            let result = try await request(.create(workspaceId: workspaceId, cwd: workspace.cwd, model: model, effort: effort, prompt: text))
             guard let id = result["agentId"]?.string, !id.isEmpty else { throw GatewayHTTPClient.ClientError.invalidResponse }
             if !entries.contains(where: { $0.hostID == .init(serverId: serverId, resourceId: id) }) {
                 var agent = result["agent"]?.object ?? [:]
                 agent["id"] = .string(id)
                 agent["workspaceId"] = .string(workspaceId)
                 if agent["cwd"] == nil { agent["cwd"] = .string(workspace.cwd) }
-                if agent["provider"] == nil { agent["provider"] = .string(provider) }
+                if agent["provider"] == nil { agent["provider"] = .string(model.provider) }
                 if let summary = summary(agent, workspace: workspace.name, fallbackDate: Date(), serverId: serverId,
                                          hostLabel: workspace.hostLabel, projectName: workspace.project, branch: workspace.branch) {
                     entries.append(summary)

@@ -403,19 +403,66 @@ function required(value) {
   return value;
 }
 
+function modelChoices(entries, serverId) {
+  const choices = [];
+  for (const { provider, status, enabled, models, shownModels } of entries) {
+    if (status !== 'ready' || enabled === false) continue;
+    for (const model of models ?? []) {
+      if (model.isSelectable === false || (shownModels?.length && !shownModels.includes(model.id))) continue;
+      const options = model.thinkingOptions ?? [];
+      choices.push({
+        serverId, provider, model: model.id, isDefault: model.isDefault,
+        efforts: options.map(option => option.id),
+        defaultEffort: model.defaultThinkingOptionId ?? options.find(option => option.isDefault)?.id,
+      });
+    }
+  }
+  return choices;
+}
+
+function toolPreview({ status, name, detail }) {
+  const preview = { type: 'tool_call', status, name };
+  if (!detail) return preview;
+  preview.kind = detail.type;
+  switch (detail.type) {
+    case 'shell':
+      preview.text = detail.command;
+      preview.exitCode = detail.exitCode;
+      break;
+    case 'read':
+    case 'edit':
+    case 'write':
+      preview.text = detail.filePath;
+      if (detail.type === 'edit' && detail.unifiedDiff) {
+        const diff = detail.unifiedDiff;
+        preview.diff = diff.length > 4000 ? diff.slice(0, 4000) + '\n…' : diff;
+      }
+      break;
+    case 'search': preview.text = detail.query; break;
+    case 'sub_agent': preview.text = detail.description; break;
+    case 'plain_text': preview.text = detail.label; break;
+  }
+  return preview;
+}
+
 function timelineEntries(entries) {
   const visible = [];
   for (const { seqStart, seqEnd, turnId, item } of entries ?? []) {
     if (!item) continue;
-    const { type, text, messageId, message, name, status } = item;
+    const { type, text, messageId, message, name } = item;
     let display;
     if (type === 'user_message' || type === 'assistant_message') {
       if (typeof text !== 'string' || !text.length) continue;
       display = { type, text, messageId, turnId: item.turnId ?? turnId };
     } else if (type === 'error') {
       display = { type, message };
-    } else if (type === 'tool_call' && status === 'running') {
-      display = { type, name, status };
+    } else if (type === 'tool_call' && name) {
+      display = toolPreview(item);
+    } else if (type === 'reasoning') {
+      display = { type: 'thinking' };
+    } else if (type === 'todo') {
+      const done = item.items.filter(task => task.completed).length;
+      display = { type: 'tool_call', name: 'Plan', text: `${done}/${item.items.length} done` };
     } else {
       continue;
     }
@@ -459,7 +506,9 @@ async function fetchTimeline(rpc, agentId, query) {
   }
   const status = page.agent?.status ?? null;
   let entries = timelineEntries(page.entries);
-  for (let i = 0; i < 2 && entries.length < 6 && page.hasOlder && page.startCursor; i++) {
+  // A burst of tool calls should not displace the conversation on first open.
+  const sparse = () => entries.length < 6 || !entries.some(({ item }) => item.type.endsWith('_message'));
+  for (let i = 0; i < 2 && sparse() && page.hasOlder && page.startCursor; i++) {
     if (cursor) break; // Only the initial screen needs automatic backfill.
     const older = await load(25, page.startCursor);
     // Stop if the daemon cannot advance the cursor, or if the timeline was rebuilt.
@@ -524,20 +573,30 @@ export function createGateway({
         const targets = daemon.directoryEntries().filter(host => serverId === null ? host.online : host.serverId === serverId);
         if (serverId !== null || !targets.length) daemon.select(serverId);
         const pages = await Promise.allSettled(targets.map(async host => {
-          const { payload } = await rpcFor(host.serverId)('fetch_workspaces_request', { page: { limit: 20 } }, ['fetch_workspaces_response']);
-          return (payload.entries ?? []).map(({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch }) =>
+          const rpc = rpcFor(host.serverId);
+          const [{ payload }, catalog] = await Promise.all([
+            rpc('fetch_workspaces_request', { page: { limit: 20 } }, ['fetch_workspaces_response']),
+            rpc('get_providers_snapshot_request', {}, ['get_providers_snapshot_response']),
+          ]);
+          const workspaces = (payload.entries ?? []).map(({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch }) =>
             ({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch, serverId: host.serverId, hostLabel: host.label }));
+          return { workspaces, models: modelChoices(catalog.payload.entries, host.serverId) };
         }));
         const available = pages.filter(page => page.status === 'fulfilled');
         if (!available.length && pages.length) throw pages[0].reason;
-        const workspaces = available.flatMap(page => page.value);
-        return reply(200, { workspaces });
+        return reply(200, {
+          workspaces: available.flatMap(page => page.value.workspaces),
+          models: available.flatMap(page => page.value.models),
+        });
       }
       if (req.method === 'POST' && path === '/v1/agents') {
         const body = await readBody(req);
         const { kind, payload } = await rpcFor(body.serverId)('create_agent_request', {
           workspaceId: required(body.workspaceId), initialPrompt: required(body.initialPrompt),
-          config: { cwd: required(body.cwd), provider: required(body.provider) },
+          config: {
+            cwd: required(body.cwd), provider: required(body.provider), model: required(body.model),
+            thinkingOptionId: body.effort === undefined ? undefined : required(body.effort),
+          },
         }, ['agent_created', 'agent_create_failed']);
         if (kind === 'agent_create_failed') throw new RequestError(422, 'Daemon could not create the agent.');
         const agent = daemon.select(body.serverId).agents.get(payload.agentId)?.agent;

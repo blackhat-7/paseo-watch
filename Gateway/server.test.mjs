@@ -52,6 +52,17 @@ function respond(packet, requests, send, top) {
     case 'fetch_workspaces_request':
       send('fetch_workspaces_response', { requestId, entries: [{ id: 'w', name: 'Workspace', workspaceDirectory: '/tmp/work' }] });
       break;
+    case 'get_providers_snapshot_request':
+      send('get_providers_snapshot_response', { requestId, entries: [
+        { provider: 'codex', status: 'ready', models: [
+          { id: 'example', isDefault: true, thinkingOptions: [{ id: 'low' }, { id: 'high' }], defaultThinkingOptionId: 'low' },
+          { id: 'hidden', isSelectable: false },
+        ] },
+        { provider: 'omp', status: 'ready', shownModels: ['one/two'], models: [{ id: 'one/two' }, { id: 'other' }] },
+        { provider: 'disabled', status: 'ready', enabled: false, models: [{ id: 'other' }] },
+        { provider: 'offline', status: 'unavailable', models: [{ id: 'other' }] },
+      ] });
+      break;
     case 'create_agent_request':
       if (message.initialPrompt === 'reject') {
         send('status', { status: 'agent_create_failed', requestId, error: 'test failure' });
@@ -67,6 +78,16 @@ function respond(packet, requests, send, top) {
       let hasOlder;
       if (agentId === 'gzip') {
         entries = [{ seqStart: 4, seqEnd: 4, item: { type: 'assistant_message', text: 'Compressible '.repeat(180) } }];
+        hasOlder = false;
+      } else if (agentId === 'activity') {
+        entries = [
+          { seqEnd: 1, item: { type: 'tool_call', name: 'Bash', status: 'completed',
+            detail: { type: 'shell', command: 'git status', exitCode: 0, output: 'private output' } } },
+          { seqEnd: 2, item: { type: 'tool_call', name: 'Edit', status: 'running',
+            detail: { type: 'edit', filePath: '/tmp/example', unifiedDiff: '+new line', oldString: 'private text' } } },
+          { seqEnd: 3, item: { type: 'tool_call', name: 'Agent', status: 'failed',
+            detail: { type: 'unknown', input: 'private input', output: 'private output' } } },
+        ];
         hasOlder = false;
       } else if (current === undefined) {
         entries = [
@@ -239,26 +260,44 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     assert.equal(mock.requests[1].page.limit, 100);
   });
   await t.test('workspaces', async () => {
-    assert.equal((await call('workspaces')).workspaces[0].id, 'w');
-    assert.equal(mock.requests.at(-1).page.limit, 20);
+    const page = await call('workspaces');
+    assert.equal(page.workspaces[0].id, 'w');
+    assert.equal(mock.requests.findLast(row => row.type === 'fetch_workspaces_request').page.limit, 20);
+    assert.deepEqual(page.models, [
+      { serverId: 'mini', provider: 'codex', model: 'example', isDefault: true, efforts: ['low', 'high'], defaultEffort: 'low' },
+      { serverId: 'mini', provider: 'omp', model: 'one/two', efforts: [] },
+    ]);
   });
   await t.test('create agent and reject failed creation', async () => {
-    const body = { workspaceId: 'w', cwd: '/tmp/work', provider: 'codex', initialPrompt: 'hello' };
+    const body = { workspaceId: 'w', cwd: '/tmp/work', provider: 'codex', model: 'example', effort: 'high', initialPrompt: 'hello' };
     assert.equal((await call('agents', { body, status: 201 })).agent.id, 'new');
-    assert.deepEqual(mock.requests.at(-1).config, { cwd: '/tmp/work', provider: 'codex' });
+    assert.deepEqual(mock.requests.at(-1).config, { cwd: '/tmp/work', provider: 'codex', model: 'example', thinkingOptionId: 'high' });
+    await call('agents', { body: { ...body, provider: 'omp', model: 'one/two', effort: undefined }, status: 201 });
+    assert.deepEqual(mock.requests.at(-1).config, { cwd: '/tmp/work', provider: 'omp', model: 'one/two' });
+    await call('agents', { body: { ...body, model: '' }, status: 400 });
     await call('agents', { body: { ...body, initialPrompt: 'reject' }, status: 422 });
   });
   await t.test('timeline is trimmed and a sparse tail backfills twice', async () => {
     const offset = mock.requests.length;
     const page = await call('agents/a/timeline');
-    assert.deepEqual(page.entries.map(entry => entry.seqEnd), [16, 17, 20, 21]);
-    assert.deepEqual(page.entries[2].item, { type: 'tool_call', status: 'running', name: 'Shell' });
-    assert.deepEqual(page.entries[3].item, { type: 'assistant_message', text: 'Done', messageId: 'message', turnId: 'turn' });
+    assert.deepEqual(page.entries.map(entry => entry.seqEnd), [16, 17, 18, 20, 21]);
+    assert.deepEqual(page.entries[2].item, { type: 'thinking' });
+    assert.deepEqual(page.entries[3].item, { type: 'tool_call', status: 'running', name: 'Shell' });
+    assert.deepEqual(page.entries[4].item, { type: 'assistant_message', text: 'Done', messageId: 'message', turnId: 'turn' });
+    assert.doesNotMatch(JSON.stringify(page), /private|discarded/);
     assert.deepEqual(page.oldestCursor, { epoch: 'test+epoch', seq: 16 });
     assert.equal(page.hasOlder, true);
     const requests = mock.requests.slice(offset);
     assert.deepEqual(requests.map(item => [item.direction, item.limit]), [['tail', 15], ['before', 25], ['before', 25]]);
     assert.ok(requests.every(item => item.wholeTurns === undefined && item.projection === 'projected'));
+  });
+  await t.test('tool activity includes commands, status and diffs without raw inputs or output', async () => {
+    const page = await call('agents/activity/timeline');
+    assert.deepEqual(page.entries.map(row => row.item), [
+      { type: 'tool_call', name: 'Bash', kind: 'shell', status: 'completed', text: 'git status', exitCode: 0 },
+      { type: 'tool_call', name: 'Edit', kind: 'edit', status: 'running', text: '/tmp/example', diff: '+new line' },
+      { type: 'tool_call', name: 'Agent', kind: 'unknown', status: 'failed' },
+    ]);
   });
   await t.test('before cursor forwards one bounded request and validates inputs', async () => {
     const offset = mock.requests.length;
@@ -398,6 +437,7 @@ test('aggregates connected hosts and routes operations by server ID', async t =>
   assert.deepEqual(snapshot.permissions.map(row => row.serverId), ['mini', 'air']);
   assert.deepEqual((await call('workspaces')).workspaces.map(row => row.serverId), ['mini', 'air']);
   assert.deepEqual((await call('workspaces?serverId=air')).workspaces.map(row => row.serverId), ['air']);
+  assert.deepEqual((await call('workspaces?serverId=air')).models.map(row => row.serverId), ['air', 'air']);
   const timeline = await call('agents/a/timeline?serverId=air');
   assert.ok(timeline.entries.length);
   assert.equal(timeline.permissions.length, 2);

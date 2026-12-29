@@ -40,7 +40,7 @@ public struct GatewayTimelinePage: Sendable {
 public enum GatewayRequest: Sendable {
     case snapshot
     case workspaces(serverId: String? = nil)
-    case create(workspaceId: String, cwd: String, provider: String, prompt: String, serverId: String? = nil)
+    case create(workspaceId: String, cwd: String, model: AgentModel, effort: String?, prompt: String)
     case timeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, serverId: String? = nil)
     case message(agentId: String, text: String, messageId: String, serverId: String? = nil)
     case cancel(agentId: String, serverId: String? = nil)
@@ -172,11 +172,12 @@ public struct GatewayHTTPClient: GatewayClient {
         switch request {
         case .snapshot: path = ["snapshot"]; serverId = nil
         case .workspaces(let host): path = ["workspaces"]; serverId = host
-        case .create(let workspace, let cwd, let provider, let prompt, let host):
-            serverId = host
+        case .create(let workspace, let cwd, let model, let effort, let prompt):
+            serverId = model.serverId
             path = ["agents"]
             body = ["workspaceId": .string(workspace), "cwd": .string(cwd),
-                    "provider": .string(provider), "initialPrompt": .string(prompt)]
+                    "provider": .string(model.provider), "model": .string(model.model), "initialPrompt": .string(prompt)]
+            if let effort { body?["effort"] = .string(effort) }
         case .timeline(let id, let limit, let cursor, let host):
             serverId = host
             guard (1...60).contains(limit) else { throw ClientError.invalidResource }
