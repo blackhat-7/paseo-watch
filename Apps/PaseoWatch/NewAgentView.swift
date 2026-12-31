@@ -125,9 +125,7 @@ struct NewAgentView: View {
         }
         .onChange(of: availableModels, initial: true) { _, choices in
             if let model, choices.contains(model) { return }
-            let preferred = store.preferredProvider
-            let candidates = choices.filter { $0.provider == preferred }
-            model = candidates.first(where: \.isDefault) ?? candidates.first ?? choices.first
+            model = store.preferredModel(for: workspaceID?.serverId)
         }
         .onChange(of: model) { _, choice in effort = choice?.defaultEffort }
         .task(id: submission) {

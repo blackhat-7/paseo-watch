@@ -19,6 +19,7 @@ public final class PaseoWatchStore {
     }
     public private(set) var unreadCompletedAgentIDs: Set<HostResourceID> = []
     public private(set) var onlineHostCount = 0
+    public private(set) var canInterpret = false
     public private(set) var permissions: [PermissionRequest] = []
     public private(set) var workspaces: [WorkspaceSummary] = []
     public private(set) var models: [AgentModel] = []
@@ -30,6 +31,7 @@ public final class PaseoWatchStore {
 
     private static let lastSeenKey = "PaseoWatch.agentLastSeenAt"
     @ObservationIgnored private let preferences: UserDefaults
+    public let computer: WatchComputer
     @ObservationIgnored private var lastSeenAt: [String: TimeInterval]
     private var entries: [AgentSummary] = []
     @ObservationIgnored private let storage: any GatewayConfigurationStorage
@@ -42,7 +44,9 @@ public final class PaseoWatchStore {
     @ObservationIgnored private let timelineInterval: Duration
     @ObservationIgnored private var snapshotETag: String?
     @ObservationIgnored private var timelineETag: String?
-    @ObservationIgnored private var isForeground = false
+    private enum Display { case active, dimmed, background }
+    @ObservationIgnored private var display = Display.background
+    private var isForeground: Bool { display == .active }
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var timelineTask: Task<Void, Never>?
     @ObservationIgnored private var timelineSelection = UUID()
@@ -54,7 +58,8 @@ public final class PaseoWatchStore {
     @ObservationIgnored private var archiving: Set<HostResourceID> = []
 
     public init(
-        gatewayStorage: any GatewayConfigurationStorage = GatewayConfigStore(),
+        computer: WatchComputer = .pc,
+        gatewayStorage: (any GatewayConfigurationStorage)? = nil,
         gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) },
         idleSnapshotInterval: Duration = .seconds(15),
         runningSnapshotInterval: Duration = .seconds(8),
@@ -63,7 +68,8 @@ public final class PaseoWatchStore {
     ) {
         self.preferences = preferences
         lastSeenAt = preferences.dictionary(forKey: Self.lastSeenKey) as? [String: TimeInterval] ?? [:]
-        storage = gatewayStorage
+        self.computer = computer
+        storage = gatewayStorage ?? computer.configuration
         factory = gatewayFactory
         self.idleSnapshotInterval = idleSnapshotInterval
         self.runningSnapshotInterval = runningSnapshotInterval
@@ -178,21 +184,95 @@ public final class PaseoWatchStore {
             .max { ($0.activityAt ?? .distantPast) < ($1.activityAt ?? .distantPast) }?.provider ?? "codex"
     }
 
+    public func preferredModel(for serverId: String?) -> AgentModel? {
+        let available = models.filter { $0.serverId == serverId }
+        let provider = preferredProvider
+        let preferred = available.filter { $0.provider == provider }
+        return preferred.first(where: \.isDefault) ?? preferred.first ?? available.first
+    }
+
+    // A shortcut reads a fresh snapshot once. It never starts a foreground polling loop.
+    func loadForShortcut() async {
+        reconnect()
+        guard let gateway else { return }
+        do {
+            applySnapshot(try await gateway.request(.snapshot))
+        } catch {
+            state = .failed(message: errorMessage(error))
+        }
+    }
+
+    func remember(_ id: HostResourceID) {
+        preferences.set(computer.chatKey(id), forKey: VoiceChats.lastSelection)
+    }
+
+    public func prepareTranscription() async {
+        // Best effort. A missed warm-up must never cancel the actual upload.
+        _ = try? await request(.prepareTranscription)
+    }
+
+    public func transcribe(_ audio: Data, format: VoiceAudioFormat = .wav) async throws -> String {
+        try await recording(audio, format: format, quick: false).text
+    }
+
+    func recording(_ audio: Data, format: VoiceAudioFormat, quick: Bool) async throws -> (text: String, intent: VoiceRequest?) {
+        do {
+            let result = try await request(.transcribe(audio, format: format, quick: quick))
+            guard let text = result["text"]?.string else { throw GatewayHTTPClient.ClientError.invalidResponse }
+            var intent: VoiceRequest?
+            if quick, let object = result["intent"]?.object {
+                intent = try? JSONDecoder().decode(VoiceRequest.self, from: JSONEncoder().encode(object))
+            }
+            return (text.trimmingCharacters(in: .whitespacesAndNewlines), intent)
+        } catch {
+            try Task.checkCancellation()
+            throw VoiceFailure("Couldn’t transcribe on \(computer.rawValue). Try the keyboard.")
+        }
+    }
+
+    func interpret(_ text: String, context: String? = nil) async throws -> VoiceRequest {
+        do {
+            let response = try await request(.interpret(text, context: context))
+            return try JSONDecoder().decode(VoiceRequest.self, from: JSONEncoder().encode(response))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch GatewayHTTPClient.ClientError.http(429) {
+            throw VoiceFailure("\(computer.rawValue) is still interpreting the previous request.")
+        } catch GatewayHTTPClient.ClientError.network(let code) where code == NSURLErrorTimedOut {
+            throw VoiceFailure("\(computer.rawValue) took too long to respond. Nothing was sent to an agent.")
+        } catch GatewayHTTPClient.ClientError.http(503) {
+            throw VoiceFailure("Codex on \(computer.rawValue) couldn’t interpret the request. Nothing was sent to an agent.")
+        } catch {
+            throw VoiceFailure("Couldn’t get an interpretation from \(computer.rawValue). Nothing was sent to an agent.")
+        }
+    }
+
+    func recentMessages(in id: HostResourceID) async throws -> [TimelinePreview] {
+        let body = try await request(.timeline(agentId: id.resourceId, limit: 30, serverId: id.serverId))
+        guard body["agentId"]?.string == id.resourceId, body["entries"]?.array != nil else {
+            throw GatewayHTTPClient.ClientError.invalidResponse
+        }
+        return WatchTimeline.project(body)
+    }
+
     public func becameActive() {
         guard !isForeground else { return }
-        isForeground = true
+        display = .active
         if gateway == nil { reconnect() }
         else { refreshVisiblePage() }
     }
 
-    public func becameInactive() {
-        isForeground = false
+    public func becameInactive(dimmed: Bool = false) {
+        display = dimmed ? .dimmed : .background
         pauseSnapshots()
-        timelineTask?.cancel()
-        timelineTask = nil
-        timelineSelection = UUID()
         olderRequest = nil
         isLoadingOlderMessages = false
+        // The frontmost chat can still receive its answer on the Always On display.
+        if !dimmed {
+            timelineTask?.cancel()
+            timelineTask = nil
+            timelineSelection = UUID()
+        }
     }
 
     public func reconnect() {
@@ -238,6 +318,7 @@ public final class PaseoWatchStore {
         archiving = []
         entries = []
         onlineHostCount = 0
+        canInterpret = false
         unreadCompletedAgentIDs = []
         permissions = []
         workspaces = []
@@ -260,14 +341,14 @@ public final class PaseoWatchStore {
         await snapshotTask?.value
     }
 
-    public func loadWorkspaces(for group: AgentWorkspaceGroup? = nil) async {
+    public func loadWorkspaces(for group: AgentWorkspaceGroup? = nil, downloads: Bool = false) async {
         guard !isLoadingWorkspaces else { return }
         workspaceError = nil
         isLoadingWorkspaces = true
         let token = generation
         defer { if token == generation { isLoadingWorkspaces = false } }
         do {
-            let result = try await request(.workspaces(serverId: group?.serverId))
+            let result = try await request(.workspaces(serverId: group?.serverId, downloads: downloads))
             guard let values = result["workspaces"]?.array else { throw GatewayHTTPClient.ClientError.invalidResponse }
             models = result["models"]?.array?.compactMap(AgentModel.init) ?? []
             var seen = Set<HostResourceID>()
@@ -319,6 +400,7 @@ public final class PaseoWatchStore {
                     entries.append(summary)
                 }
             }
+            remember(.init(serverId: serverId, resourceId: id))
             startSnapshot()
             return id
         } catch {
@@ -345,6 +427,7 @@ public final class PaseoWatchStore {
         let identity = HostResourceID(serverId: serverId, resourceId: agentId)
         guard activeAgentID != identity else { return }
         activeAgentID = identity
+        remember(identity)
         markAgentSeen(identity)
         pauseSnapshots()
         timelineETag = nil
@@ -450,7 +533,9 @@ public final class PaseoWatchStore {
     public func sendMessage(agentId: String, serverId: String? = nil, text: String) async -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
-        return await perform(.message(agentId: agentId, text: text, messageId: UUID().uuidString, serverId: serverId))
+        let sent = await perform(.message(agentId: agentId, text: text, messageId: UUID().uuidString, serverId: serverId))
+        if sent { remember(.init(serverId: serverId, resourceId: agentId)) }
+        return sent
     }
 
     @discardableResult
@@ -500,12 +585,24 @@ public final class PaseoWatchStore {
     }
 
     private func request(_ operation: GatewayRequest) async throws -> PaseoWireMessages.Object {
-        guard isConnected, let gateway else { throw GatewayHTTPClient.ClientError.http(503) }
+        let stage = operation.voiceStage
+        let trace = stage == nil ? nil : VoiceTrace.current
+        guard isConnected, let gateway else {
+            trace?.mark(.offline, computer: computer)
+            throw GatewayHTTPClient.ClientError.http(503)
+        }
+        if let stage { trace?.mark(stage, computer: computer) }
         let token = generation
-        let response = try await gateway.request(operation)
-        try Task.checkCancellation()
-        guard token == generation else { throw CancellationError() }
-        return response
+        do {
+            let response = try await gateway.request(operation)
+            try Task.checkCancellation()
+            guard token == generation else { throw CancellationError() }
+            trace?.mark(.received, computer: computer)
+            return response
+        } catch {
+            trace?.failed(error, computer: computer)
+            throw error
+        }
     }
 
     private func perform(_ operation: GatewayRequest) async -> Bool {
@@ -574,6 +671,7 @@ public final class PaseoWatchStore {
             else { unreadCompletedAgentIDs.insert(id) }
         }
         entries = updated
+        canInterpret = payload["canInterpret"] == .bool(true)
         onlineHostCount = payload["hosts"]?.array?.filter { $0.object?["online"] == .bool(true) }.count ?? 1
         applyPermissions(requests)
         state = .connected(serverId: serverID)
@@ -627,7 +725,7 @@ public final class PaseoWatchStore {
         timelineTask?.cancel()
         timelineTask = nil
         timelineSelection = UUID()
-        guard isForeground, let id = activeAgentID, let gateway, isConnected else { return }
+        guard display != .background, let id = activeAgentID, let gateway, isConnected else { return }
         let token = generation
         let selection = timelineSelection
         let activeInterval = timelineInterval
@@ -648,10 +746,10 @@ public final class PaseoWatchStore {
                     guard let self, self.generation == token, self.timelineSelection == selection,
                           !Task.isCancelled else { return }
                     if self.messages.isEmpty { self.actionError = self.errorMessage(error) }
-                    if !self.entries.contains(where: { $0.hostID == id && $0.isRunning }) { break }
                 }
                 // A new turn can start on the desktop while the Watch is still showing this chat.
                 let running = self?.entries.contains { $0.hostID == id && $0.isRunning } == true
+                if !running && self?.isForeground != true { break }
                 do { try await Task.sleep(for: running ? activeInterval : quietInterval) } catch { return }
             }
             if let self, self.generation == token, self.timelineSelection == selection { self.timelineTask = nil }

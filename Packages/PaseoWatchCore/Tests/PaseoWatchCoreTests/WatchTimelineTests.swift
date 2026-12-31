@@ -33,6 +33,18 @@ final class WatchTimelineTests: XCTestCase {
         XCTAssertEqual(rows.map(\.text), [text, "Second", "Failed", "Running Shell"])
     }
 
+    func testTappableLinksKeepTheDestinationAndExcludeNonWebActions() throws {
+        let link = "https://example.org/files?q=a+b#one"
+        let text = try XCTUnwrap(WatchMarkdown.inline(
+            "[**Download** file](" + link + ") and [same](" + link + "), then https://example.org/next."))
+        XCTAssertEqual(WatchMarkdown.webLinks(in: text).map { $0.absoluteString }, [link, "https://example.org/next"])
+        let blocked = try XCTUnwrap(WatchMarkdown.inline(
+            "[App](paseowatch://listen) [File](file:///test) [Email](mailto:a@example.org) [Login](https://a:b@example.org)"))
+        XCTAssertTrue(WatchMarkdown.webLinks(in: blocked).isEmpty)
+        XCTAssertFalse(WatchMarkdown.isWebLink(try XCTUnwrap(URL(string: "https:///no-host"))))
+        XCTAssertTrue(WatchMarkdown.isWebLink(try XCTUnwrap(URL(string: "HTTP://example.org"))))
+    }
+
     func testMarkdownBlocksAndInlineStyles() throws {
         let source = "# Title\n\n- **Bold**\n1. *Italic*\n\n```swift\n  let x = 1\n```\n\n[Link](https://example.com)"
         XCTAssertEqual(WatchMarkdown.blocks(source), [

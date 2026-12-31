@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Speak when you open Paseo. If you lower your wrist mid-sentence, recording continues until you pause. Your PC or Mac transcribes the audio.</string>
+    <key>INAlternativeAppNames</key>
+    <array>
+        <dict>
+            <key>INAlternativeAppName</key>
+            <string>Agent Desk</string>
+        </dict>
+        <dict>
+            <key>INAlternativeAppName</key>
+            <string>Pursue</string>
+        </dict>
+    </array>
+</dict>
+</plist>

@@ -64,6 +64,20 @@ public enum WatchMarkdown {
         return result
     }
 
+    public static func isWebLink(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty else { return false }
+        return url.user == nil && url.password == nil
+    }
+
+    public static func webLinks(in text: AttributedString) -> [URL] {
+        var seen = Set<URL>()
+        return text.runs[\.link].compactMap { url, _ in
+            guard let url, isWebLink(url), seen.insert(url).inserted else { return nil }
+            return url
+        }
+    }
+
     public static func inline(_ text: String) -> AttributedString? {
         try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
     }

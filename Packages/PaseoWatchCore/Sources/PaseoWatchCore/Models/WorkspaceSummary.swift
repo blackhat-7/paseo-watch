@@ -5,6 +5,7 @@ public struct AgentModel: Identifiable, Equatable, Sendable {
     public let efforts: [String]
     public let defaultEffort: String?
     public let isDefault: Bool
+    public let isLocal: Bool
     public var id: String { provider + "/" + model }
 
     init?(_ value: PaseoWireMessages.Value) {
@@ -14,6 +15,7 @@ public struct AgentModel: Identifiable, Equatable, Sendable {
         self.model = model
         serverId = row["serverId"]?.string
         isDefault = row["isDefault"] == .bool(true)
+        isLocal = row["local"] == .bool(true)
         let efforts = row["efforts"]?.array?.compactMap(\.string) ?? []
         self.efforts = efforts
         defaultEffort = row["defaultEffort"]?.string.flatMap { efforts.contains($0) ? $0 : nil }

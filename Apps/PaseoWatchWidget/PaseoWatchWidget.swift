@@ -44,20 +44,21 @@ private struct ComplicationView: View {
                     icon.font(.headline)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Paseo").font(.headline)
-                        Text("Open agents").font(.caption)
+                        Text("Tap to speak").font(.caption)
                     }
                     .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             default:
-                Label("Paseo", systemImage: "terminal")
+                Label("Paseo", systemImage: "waveform")
             }
         }
+        .widgetURL(URL(string: "paseowatch://listen"))
         .containerBackground(.fill.tertiary, for: .widget)
     }
 
     private var icon: some View {
-        Image(systemName: "terminal")
+        Image(systemName: "waveform")
             .widgetAccentable()
             .accessibilityHidden(true)
     }
@@ -70,7 +71,7 @@ struct PaseoWatchWidget: Widget {
             ComplicationView()
         }
         .configurationDisplayName("Paseo")
-        .description("Open Paseo to view agents and review requests.")
+        .description("Speak to Paseo or browse your agents.")
         .supportedFamilies([.accessoryCircular, .accessoryCorner, .accessoryInline, .accessoryRectangular])
     }
 }

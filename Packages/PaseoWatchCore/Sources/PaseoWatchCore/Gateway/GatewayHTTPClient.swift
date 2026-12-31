@@ -37,9 +37,16 @@ public struct GatewayTimelinePage: Sendable {
     }
 }
 
+public enum VoiceAudioFormat: String, Sendable {
+    case wav = "audio/wav", aac = "audio/aac"
+}
+
 public enum GatewayRequest: Sendable {
     case snapshot
-    case workspaces(serverId: String? = nil)
+    case interpret(String, context: String? = nil)
+    case prepareTranscription
+    case transcribe(Data, format: VoiceAudioFormat = .wav, quick: Bool = false)
+    case workspaces(serverId: String? = nil, downloads: Bool = false)
     case create(workspaceId: String, cwd: String, model: AgentModel, effort: String?, prompt: String)
     case timeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, serverId: String? = nil)
     case message(agentId: String, text: String, messageId: String, serverId: String? = nil)
@@ -171,7 +178,23 @@ public struct GatewayHTTPClient: GatewayClient {
         var method = "GET"
         switch request {
         case .snapshot: path = ["snapshot"]; serverId = nil
-        case .workspaces(let host): path = ["workspaces"]; serverId = host
+        case .interpret(let text, let context):
+            path = ["interpret"]
+            serverId = nil
+            body = ["text": .string(text)]
+            if let context { body?["context"] = .string(context) }
+        case .prepareTranscription:
+            path = ["transcribe", "prepare"]
+            serverId = nil
+            body = [:]
+        case .transcribe(_, _, let quick):
+            path = ["transcribe"]
+            serverId = nil
+            if quick { query.append(URLQueryItem(name: "quick", value: "1")) }
+        case .workspaces(let host, let downloads):
+            path = ["workspaces"]
+            serverId = host
+            if downloads { query.append(URLQueryItem(name: "downloads", value: "1")) }
         case .create(let workspace, let cwd, let model, let effort, let prompt):
             serverId = model.serverId
             path = ["agents"]
@@ -225,8 +248,20 @@ public struct GatewayHTTPClient: GatewayClient {
         }
         guard let url = parts.url else { throw ClientError.invalidResource }
         var result = URLRequest(url: url)
-        if case .snapshot = request { result.timeoutInterval = 10 }
+        switch request {
+        case .snapshot, .timeline(_, _, nil, _): result.timeoutInterval = 10
+        case .prepareTranscription: result.timeoutInterval = 3
+        case .transcribe(let audio, let format, let quick):
+            method = "POST"
+            result.timeoutInterval = quick ? 32 : 20
+            result.setValue(format.rawValue, forHTTPHeaderField: "Content-Type")
+            result.httpBody = audio
+        default: break
+        }
         result.httpMethod = method
+        if let trace = VoiceTrace.current, request.voiceStage != nil {
+            result.setValue(trace.id.uuidString, forHTTPHeaderField: "X-Paseo-Trace")
+        }
         result.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         if let body {
             result.httpMethod = "POST"

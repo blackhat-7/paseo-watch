@@ -12,6 +12,9 @@
 		00000000000000000000000C /* AgentListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000005 /* AgentListView.swift */; };
 		C306B6BA4B14449685E58DA1 /* WorkspaceAgentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C306B6BA4B14449685E58DA2 /* WorkspaceAgentsView.swift */; };
 		00000000000000000000000D /* PaseoWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000006 /* PaseoWatchApp.swift */; };
+		D556D556B1A4A9DE2EF20001 /* PaseoShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D556D556B1A4A9DE2EF20002 /* PaseoShortcuts.swift */; };
+		D556D556B1A4A9DE2EF30001 /* WatchVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = D556D556B1A4A9DE2EF30002 /* WatchVoice.swift */; };
+		D556D556B1A4A9DE2EF40001 /* VoiceOrb.swift in Sources */ = {isa = PBXBuildFile; fileRef = D556D556B1A4A9DE2EF40002 /* VoiceOrb.swift */; };
 		00000000000000000000000E /* PermissionSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000007 /* PermissionSheetView.swift */; };
 		000000000000000000000011 /* PaseoWatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = 00000000000000000000000A /* PaseoWatchCore */; };
 		000000000000000000000032 /* NewAgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000031 /* NewAgentView.swift */; };
@@ -50,6 +53,9 @@
 		000000000000000000000005 /* AgentListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentListView.swift; sourceTree = "<group>"; };
 		C306B6BA4B14449685E58DA2 /* WorkspaceAgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceAgentsView.swift; sourceTree = "<group>"; };
 		000000000000000000000006 /* PaseoWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaseoWatchApp.swift; sourceTree = "<group>"; };
+		D556D556B1A4A9DE2EF20002 /* PaseoShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaseoShortcuts.swift; sourceTree = "<group>"; };
+		D556D556B1A4A9DE2EF30002 /* WatchVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchVoice.swift; sourceTree = "<group>"; };
+		D556D556B1A4A9DE2EF40002 /* VoiceOrb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceOrb.swift; sourceTree = "<group>"; };
 		000000000000000000000007 /* PermissionSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionSheetView.swift; sourceTree = "<group>"; };
 		000000000000000000000009 /* PaseoWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = PaseoWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		000000000000000000000031 /* NewAgentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewAgentView.swift; sourceTree = "<group>"; };
@@ -77,6 +83,9 @@
 				000000000000000000000005 /* AgentListView.swift */,
 				C306B6BA4B14449685E58DA2 /* WorkspaceAgentsView.swift */,
 				000000000000000000000006 /* PaseoWatchApp.swift */,
+				D556D556B1A4A9DE2EF20002 /* PaseoShortcuts.swift */,
+				D556D556B1A4A9DE2EF30002 /* WatchVoice.swift */,
+				D556D556B1A4A9DE2EF40002 /* VoiceOrb.swift */,
 				000000000000000000000007 /* PermissionSheetView.swift */,
 				000000000000000000000031 /* NewAgentView.swift */,
 				000000000000000000000033 /* Assets.xcassets */,
@@ -202,6 +211,9 @@
 				00000000000000000000000C /* AgentListView.swift in Sources */,
 				C306B6BA4B14449685E58DA1 /* WorkspaceAgentsView.swift in Sources */,
 				00000000000000000000000D /* PaseoWatchApp.swift in Sources */,
+				D556D556B1A4A9DE2EF20001 /* PaseoShortcuts.swift in Sources */,
+				D556D556B1A4A9DE2EF30001 /* WatchVoice.swift in Sources */,
+				D556D556B1A4A9DE2EF40001 /* VoiceOrb.swift in Sources */,
 				00000000000000000000000E /* PermissionSheetView.swift in Sources */,
 				000000000000000000000032 /* NewAgentView.swift in Sources */,
 			);
@@ -235,6 +247,7 @@
 
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Paseo;
+				INFOPLIST_FILE = Apps/PaseoWatch/Info.plist;
 				INFOPLIST_KEY_WKApplication = YES;
 				INFOPLIST_KEY_WKWatchOnly = YES;
 				MARKETING_VERSION = 0.1.0;
@@ -258,6 +271,7 @@
 
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Paseo;
+				INFOPLIST_FILE = Apps/PaseoWatch/Info.plist;
 				INFOPLIST_KEY_WKApplication = YES;
 				INFOPLIST_KEY_WKWatchOnly = YES;
 				MARKETING_VERSION = 0.1.0;

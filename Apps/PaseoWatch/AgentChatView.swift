@@ -1,3 +1,4 @@
+import AuthenticationServices
 import PaseoWatchCore
 import SwiftUI
 
@@ -6,6 +7,17 @@ struct AgentChatView: View {
     let agentID: String
     let serverId: String?
     let title: String
+    var spokenPrompt: String? = nil
+    var initialTrace: VoiceTrace? = nil
+
+    @Environment(\.scenePhase) private var phase
+    @State private var voice = WatchVoice()
+    @State private var replyTrace: VoiceTrace?
+    @State private var pendingReply: SpokenTurn?
+    @State private var mutedReply = false
+    @State private var webSession: ASWebAuthenticationSession?
+    @State private var linkFailed = false
+    @State private var opened = false
 
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -16,9 +28,11 @@ struct AgentChatView: View {
     @State private var isSending = false
     private let controlHeight: CGFloat = 40
 
-    private var isRunning: Bool {
-        store.agents.first(where: { $0.hostID == .init(serverId: serverId, resourceId: agentID) })?.isRunning == true
+    private var status: String? {
+        store.agents.first(where: { $0.hostID == .init(serverId: serverId, resourceId: agentID) })?.status
     }
+
+    private var isRunning: Bool { status == "running" }
 
     private var replyStatus: String? {
         if isSending { return "Sending…" }
@@ -51,10 +65,20 @@ struct AgentChatView: View {
                        messages.contains(where: { $0.id == first.id }) {
                         scroll.scrollTo(first.id, anchor: .top)
                     } else if following, messages.last != previous.last {
-                        let animate = !reduceMotion && !previous.isEmpty && previous.last?.id != messages.last?.id
+                        let animate = !reduceMotion && !isLuminanceReduced && !previous.isEmpty
+                            && previous.last?.id != messages.last?.id
                         withAnimation(animate ? .easeOut(duration: 0.2) : nil) {
                             scroll.scrollTo("latest", anchor: .bottom)
                         }
+                    }
+                }
+                .onChange(of: phase == .active && !isLuminanceReduced) { _, awake in
+                    if awake {
+                        if following && !scrolling { scroll.scrollTo("latest", anchor: .bottom) }
+                    } else {
+                        if scrolling { following = false; scrolling = false }
+                        replyTrace?.mark(isLuminanceReduced ? .dimmed : .inactive)
+                        mutedReply = true
                     }
                 }
                 .onChange(of: replyStatus) { _, _ in
@@ -62,8 +86,37 @@ struct AgentChatView: View {
                 }
         }
         .navigationTitle(title)
-        .task { store.openTimeline(agentId: agentID, serverId: serverId) }
-        .onDisappear { store.closeTimeline(agentId: agentID, serverId: serverId) }
+        .task {
+            store.openTimeline(agentId: agentID, serverId: serverId)
+            if !opened, let spokenPrompt {
+                mutedReply = false
+                replyTrace = initialTrace
+                replyTrace?.mark(.chatOpened, computer: store.computer)
+                pendingReply = SpokenTurn(prompt: spokenPrompt)
+            }
+            opened = true
+        }
+        .onChange(of: pendingReply?.answer(in: store.messages, status: status)) { _, answer in
+            guard let answer else { return }
+            pendingReply = nil
+            replyTrace?.mark(.answer)
+            if !mutedReply && phase == .active && !isLuminanceReduced && following {
+                voice.speak(answer, trace: replyTrace)
+            } else {
+                replyTrace?.mark(.speechSkipped)
+            }
+            replyTrace = nil
+        }
+        .alert("Couldn’t open this link on the Watch.", isPresented: $linkFailed) {
+            Button("OK", role: .cancel) {}
+        }
+        .voiceLifecycle(voice)
+        .onDisappear {
+            replyTrace?.mark(.navigation)
+            replyTrace = nil
+            pendingReply = nil
+            store.closeTimeline(agentId: agentID, serverId: serverId)
+        }
     }
 
     @ViewBuilder
@@ -73,8 +126,9 @@ struct AgentChatView: View {
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .onScrollPhaseChange { _, phase, context in
                     switch phase {
-                    case .tracking, .interacting, .decelerating:
+                    case .interacting, .decelerating:
                         scrolling = true
+                        if phase == .interacting { voice.cancel(.scroll) }
                     case .idle where scrolling:
                         scrolling = false
                         let geometry = context.geometry
@@ -189,7 +243,7 @@ struct AgentChatView: View {
             if message.role == .error {
                 Text(verbatim: message.text).font(.footnote).foregroundStyle(.red)
             } else {
-                MarkdownMessage(text: message.text)
+                MarkdownMessage(text: message.text, open: openPage)
             }
         }
         .padding(.horizontal, 10)
@@ -198,24 +252,46 @@ struct AgentChatView: View {
                     in: RoundedRectangle(cornerRadius: 15, style: .continuous))
         .padding(mine ? .leading : .trailing, 9)
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel((mine ? "You. " : "Agent. ") + message.text)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(mine ? "You" : "Agent")
+    }
+
+    private func openPage(_ url: URL) {
+        guard webSession == nil, phase == .active, !isLuminanceReduced,
+              WatchMarkdown.isWebLink(url) else { return }
+        // watchOS has no general web view. Keep the system sheet separate
+        // from the gateway session and ignore all callback data.
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: nil) { _, error in
+            let failed = error != nil && (error as? ASWebAuthenticationSessionError)?.code != .canceledLogin
+            Task { @MainActor in
+                webSession = nil
+                linkFailed = failed
+            }
+        }
+        session.prefersEphemeralWebBrowserSession = true
+        guard session.start() else { linkFailed = true; return }
+        webSession = session
+        mutedReply = true
+        voice.cancel(.navigation)
     }
 
     private var controls: some View {
         HStack(spacing: 6) {
             if unsent.isEmpty {
-                TextFieldLink(prompt: Text("Reply")) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "waveform")
-                        Text("Reply").lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: controlHeight)
-                } onSubmit: { send($0) }
-                .accessibilityLabel("Reply")
-                .accessibilityHint("Type or dictate a message")
-                .chatButton(.blue)
-                .disabled(isSending || !store.isConnected)
+                VoiceButton(voice: voice, title: "Reply") {
+                    pendingReply = nil
+                    replyTrace = nil
+                    voice.listen(on: [store], source: .reply) { text, trace, _ in send(text, trace: trace) }
+                }
+                .disabled(!voice.busy && (isSending || !store.isConnected))
+                if !voice.busy {
+                    TextFieldLink(prompt: Text("Reply")) {
+                        Image(systemName: "keyboard").frame(width: controlHeight, height: controlHeight)
+                    } onSubmit: { send($0) }
+                    .accessibilityLabel("Type or dictate a reply")
+                    .chatButton(.blue)
+                    .disabled(isSending || !store.isConnected)
+                }
             } else {
                 TextField("Reply", text: $unsent)
                     .onSubmit { send(unsent) }
@@ -223,6 +299,9 @@ struct AgentChatView: View {
             }
             if isRunning {
                 Button(role: .destructive) {
+                    voice.cancel()
+                    replyTrace = nil
+                    pendingReply = nil
                     Task { await store.stopAgent(agentId: agentID, serverId: serverId) }
                 } label: {
                     Image(systemName: "stop.fill").frame(width: controlHeight, height: controlHeight)
@@ -237,11 +316,17 @@ struct AgentChatView: View {
         .animation(reduceMotion ? nil : .snappy, value: isRunning)
     }
 
-    private func send(_ text: String) {
+    private func send(_ text: String, trace: VoiceTrace? = nil) {
         guard !isSending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        mutedReply = false
+        replyTrace = trace
+        pendingReply = trace != nil ? SpokenTurn(prompt: text, messages: store.messages) : nil
         isSending = true
         Task {
-            let sent = await store.sendMessage(agentId: agentID, serverId: serverId, text: text)
+            let sent = await VoiceTrace.$current.withValue(trace) {
+                await store.sendMessage(agentId: agentID, serverId: serverId, text: text)
+            }
+            if !sent { pendingReply = nil; replyTrace = nil }
             unsent = sent ? "" : text
             isSending = false
         }
@@ -262,6 +347,7 @@ private extension View {
 
 private struct MarkdownMessage: View {
     let text: String
+    let open: (URL) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -288,12 +374,38 @@ private struct MarkdownMessage: View {
         }
         .font(.footnote)
         .environment(\.openURL, OpenURLAction { url in
-            ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+            guard WatchMarkdown.isWebLink(url) else { return .discarded }
+            open(url)
+            return .handled
         })
     }
 
-    private func inline(_ line: String) -> Text {
-        if let rendered = WatchMarkdown.inline(line) { return Text(rendered) }
-        return Text(verbatim: line)
+    @ViewBuilder
+    private func inline(_ line: String) -> some View {
+        if let rendered = WatchMarkdown.inline(line) {
+            let links = WatchMarkdown.webLinks(in: rendered)
+            VStack(alignment: .leading, spacing: 4) {
+                if links.count != 1 || links.first?.absoluteString != line {
+                    Text(rendered)
+                }
+                ForEach(links, id: \.self) { url in
+                    Button { open(url) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "safari")
+                            Text(verbatim: (url.host ?? "") + (links.count > 1 ? url.path : ""))
+                                .lineLimit(2).truncationMode(.middle)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Open on Apple Watch")
+                }
+            }
+        } else {
+            Text(verbatim: line)
+        }
     }
 }

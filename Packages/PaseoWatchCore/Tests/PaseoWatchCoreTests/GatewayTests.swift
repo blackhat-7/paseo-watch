@@ -89,6 +89,7 @@ final class GatewayTests: XCTestCase {
         let timeline = try client.makeRequest(.timeline(agentId: "id/with spaces"))
         XCTAssertEqual(timeline.url?.absoluteString, "http://127.0.0.1:6789/v1/agents/id%2Fwith%20spaces/timeline?limit=15")
         XCTAssertEqual(timeline.value(forHTTPHeaderField: "Authorization"), "Bearer " + token)
+        XCTAssertEqual(timeline.timeoutInterval, 10)
         let earlier = try client.makeRequest(.timeline(agentId: "a", limit: 25, beforeCursor: .init(epoch: "test+epoch", seq: 4)))
         XCTAssertEqual(earlier.url?.absoluteString, "http://127.0.0.1:6789/v1/agents/a/timeline?limit=25&beforeEpoch=test%2Bepoch&beforeSeq=4")
         let permission = try client.makeRequest(.permission(requestId: "p1", agentId: "a1", behavior: .deny))
@@ -273,7 +274,60 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
-    func testChatUsesTimelineOnlyAndPausesWhenScreenDims() async throws {
+    func testOpenChatCompletesWhileDimmedThenRestsUntilWake() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-dimmed-chat")
+        let mock = GatewayMock()
+        await mock.setPending(false)
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    runningSnapshotInterval: .milliseconds(40), timelineInterval: .milliseconds(20))
+        defer { store.disconnect() }
+        store.becameActive()
+        try await wait { store.isConnected }
+        store.openTimeline(agentId: "a")
+        try await wait { store.messages.last?.text == "Latest" }
+        await mock.setTimelineStatus("running")
+        let sent = await store.sendMessage(agentId: "a", text: "Follow up")
+        XCTAssertTrue(sent)
+        try await wait { store.agents.first?.isRunning == true }
+        store.becameInactive(dimmed: true)
+        await mock.setReply("Working")
+        try await wait { store.messages.last?.text == "Working" }
+        await mock.complete("Done")
+        try await wait { store.messages.last?.text == "Done" && store.agents.first?.isRunning == false }
+        let completed = await mock.operations
+        XCTAssertEqual(completed.filter { $0 == "message" }.count, 1)
+        XCTAssertEqual(completed.filter { $0 == "snapshot" }.count, 1)
+        await mock.setReply("Another turn")
+        try await Task.sleep(for: .milliseconds(120))
+        let paused = await mock.operations
+        XCTAssertEqual(paused, completed)
+        store.becameActive()
+        try await wait { store.messages.last?.text == "Another turn" }
+    }
+
+    @MainActor
+    func testIdleTimelineRecoversFromLostReadWithoutTouch() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-reconnect-chat")
+        let mock = GatewayMock()
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    runningSnapshotInterval: .milliseconds(25))
+        defer { store.disconnect() }
+        store.becameActive()
+        try await wait { store.isConnected }
+        store.openTimeline(agentId: "a")
+        try await wait { store.messages.last?.text == "Latest" }
+        await mock.loseReadBeforeReply()
+        try await wait { store.messages.last?.text == "Recovered" }
+        let operations = await mock.operations
+        XCTAssertTrue(operations.contains("lost read"))
+        XCTAssertFalse(operations.contains("message"))
+        XCTAssertNil(store.actionError)
+    }
+
+    @MainActor
+    func testChatUsesTimelineOnlyAndPausesInBackground() async throws {
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
                                        token: "test-token-chat-polling")
         let mock = GatewayMock()
@@ -296,6 +350,7 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(store.messages.count, 2)
         XCTAssertEqual(store.permissions.first?.id.requestID, "p")
 
+        store.becameInactive(dimmed: true)
         store.becameInactive()
         let paused = await mock.operations
         await mock.setTimelineStatus("idle")
@@ -513,6 +568,9 @@ private actor GatewayMock: GatewayClient {
     var timelineStatus = "idle"
     private var reply = "Latest"
     func setReply(_ text: String) { reply = text }
+    func complete(_ text: String) { reply = text; timelineStatus = "idle" }
+    private var loseRead = false
+    func loseReadBeforeReply() { loseRead = true; reply = "Recovered" }
     var snapshotStatus = "idle"
     var updatedAt: String?
 
@@ -556,6 +614,8 @@ private actor GatewayMock: GatewayClient {
     func request(_ operation: GatewayRequest) async throws -> Object {
         if offline { throw GatewayHTTPClient.ClientError.network(-1009) }
         switch operation {
+        case .interpret:
+            throw GatewayHTTPClient.ClientError.invalidResource
         case .snapshot:
             operations.append("snapshot")
             var agent: Object = ["id": .string("a"), "status": .string(snapshotStatus)]
@@ -567,6 +627,11 @@ private actor GatewayMock: GatewayClient {
             ]
         case .timeline(_, _, let cursor, _):
             operations.append("timeline")
+            if loseRead {
+                loseRead = false
+                operations.append("lost read")
+                throw GatewayHTTPClient.ClientError.network(-1005)
+            }
             if let cursor { requestedCursor = cursor }
             func entry(_ seq: Int64, _ text: String) -> PaseoWireMessages.Value {
                 .object(["seqEnd": .integer(seq), "item": .object([
@@ -581,6 +646,7 @@ private actor GatewayMock: GatewayClient {
                 "hasOlder": .bool(cursor == nil),
                 "oldestCursor": .object(["epoch": .string("e"), "seq": .integer(cursor == nil ? 3 : 1)]),
             ]
+        case .transcribe, .prepareTranscription: throw GatewayHTTPClient.ClientError.invalidResource
         case .workspaces:
             operations.append("workspaces")
             return ["workspaces": .array([.object([
