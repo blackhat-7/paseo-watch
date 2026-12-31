@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { Readable } from 'node:stream';
 import { gunzipSync } from 'node:zlib';
-import { createGateway } from './server.mjs';
+import { createGateway, voiceEventLog } from './server.mjs';
+import { finalVoiceResult, parseVoiceResult } from './voice.mjs';
 
 const TOKEN = 'local-test-token-0123456789';
 const agent = (id, updatedAt, pendingPermissions = []) => ({
@@ -62,6 +66,9 @@ function respond(packet, requests, send, top) {
         { provider: 'disabled', status: 'ready', enabled: false, models: [{ id: 'other' }] },
         { provider: 'offline', status: 'unavailable', models: [{ id: 'other' }] },
       ] });
+      break;
+    case 'agent.create.request':
+      send('agent.create.response', { requestId, agent: agent('voice', '2026-01-04T00:00:00Z'), error: null });
       break;
     case 'create_agent_request':
       if (message.initialPrompt === 'reject') {
@@ -123,7 +130,7 @@ function respond(packet, requests, send, top) {
   }
 }
 
-function inProcessDaemon() {
+function inProcessDaemon(onRequest) {
   const requests = [];
   return {
     requests,
@@ -135,9 +142,11 @@ function inProcessDaemon() {
           socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
         }
       });
-      socket.send = data => respond(JSON.parse(data), requests, (type, payload) => {
-        top({ type: 'session', message: { type, payload } });
-      }, top);
+      socket.send = data => {
+        const packet = JSON.parse(data);
+        const send = (type, payload) => top({ type: 'session', message: { type, payload } });
+        if (!onRequest?.(packet.message, send)) respond(packet, requests, send, top);
+      };
       socket.close = () => {
         socket.readyState = WebSocket.CLOSED;
         socket.dispatchEvent(new Event('close'));
@@ -149,19 +158,21 @@ function inProcessDaemon() {
   };
 }
 
-function inProcessRequest(server, path, body, token, method, encoding, etag) {
+function inProcessRequest(server, path, body, token, method, encoding, etag, trace, type = 'audio/wav') {
   return new Promise(resolve => {
-    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), {
+    const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body))]), {
       url: '/v1/' + path, method,
       headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'accept-encoding': encoding, ...(etag ? { 'if-none-match': etag } : {}) },
     });
+    if (trace) req.headers['x-paseo-trace'] = trace;
+    if (Buffer.isBuffer(body)) req.headers['content-type'] = type;
     const headers = new Headers();
-    const res = {
+    const res = Object.assign(new EventEmitter(), {
       writable: true, status: 0, headers,
       setHeader(name, value) { headers.set(name, value); },
       writeHead(status) { this.status = status; },
       end(data) { resolve({ status: this.status, headers, text: () => data?.toString() ?? '', json: () => JSON.parse(headers.get('content-encoding') === 'gzip' ? gunzipSync(data) : data) }); },
-    };
+    });
     server.emit('request', req, res);
   });
 }
@@ -208,7 +219,181 @@ test('rejects missing or weak startup tokens', () => {
   assert.throws(() => createGateway({ token: '' }), /openssl rand -hex 32/);
 });
 
+test('only one authenticated, valid Watch recording reaches local transcription at a time', async t => {
+  // Mono 16 kHz PCM with a metadata chunk before the samples.
+  const wav = Buffer.from('524946463000000057415645666d74201000000001000100803e0000007d000002001000' +
+    '4a554e4b00000000646174610400000000000000', 'hex');
+  const events = [];
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const gateway = createGateway({
+    token: TOKEN, webSocketFactory: inProcessDaemon().socketFactory,
+    voiceLog: event => events.push(event),
+    transcribe: async bytes => {
+      assert.deepEqual(bytes, wav);
+      if (++calls === 1) return pending.promise;
+      if (calls === 2) throw new Error('private input');
+      return '';
+    },
+  });
+  t.after(() => gateway.emit('close'));
+  const upload = (body, token = TOKEN) => inProcessRequest(gateway, 'transcribe', body, token, 'POST');
+  assert.equal((await upload(wav, 'wrong')).status, 401);
+  assert.equal((await upload({})).status, 415);
+  assert.equal((await upload(Buffer.alloc(2 * 1024 * 1024 + 1))).status, 413);
+  assert.equal((await upload(wav.subarray(0, -1))).status, 400);
+  const stereo = Buffer.from(wav);
+  stereo.writeUInt16LE(2, 22);
+  assert.equal((await upload(stereo)).status, 400);
+  assert.equal(calls, 0);
+  const first = upload(wav);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await upload(wav)).status, 429);
+  pending.resolve('Which agents are running?');
+  assert.deepEqual((await first).json(), { text: 'Which agents are running?' });
+  const failure = await upload(wav);
+  assert.equal(failure.status, 503);
+  assert.doesNotMatch(failure.text(), /private input/);
+  assert.deepEqual((await upload(wav)).json(), { text: '' });
+  assert.ok(events.every(event => event.stage === 'transcribe' && event.trace.length === 36));
+  assert.deepEqual(events.filter(event => event.status).map(event => [event.status, event.result]), [
+    [415, 'rejected'], [413, 'rejected'], [400, 'rejected'], [400, 'rejected'], [429, 'rejected'],
+    [200, 'speech'], [503, 'failed'], [200, 'empty'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(events), /Which agents|private input|52494646/);
+});
+
+test('authenticated warmup and bounded AAC use the same single speech slot as WAV', async t => {
+  const frame = Buffer.from('fff9606001600000d00007', 'hex'); // 16 kHz mono AAC-LC silence
+  const events = [], pcm = Buffer.from('decoded');
+  const decoding = Promise.withResolvers();
+  let prepared = 0, decoded = 0;
+  const transcribe = async wav => {
+    assert.equal(wav, pcm);
+    return 'private speech';
+  };
+  transcribe.prepare = () => { prepared++; };
+  const gateway = createGateway({
+    token: TOKEN, webSocketFactory: inProcessDaemon().socketFactory, transcribe,
+    voiceLog: event => events.push(event),
+    decodeAudio: bytes => {
+      decoded++;
+      assert.deepEqual(bytes, frame);
+      return decoding.promise;
+    },
+  });
+  t.after(() => gateway.emit('close'));
+  const post = (path, body, token = TOKEN) => inProcessRequest(gateway, path, body, token, 'POST',
+    undefined, undefined, '12345678-ABCD-4321-ABCD-123456789ABC', 'audio/aac');
+  assert.equal((await post('transcribe/prepare', {}, 'wrong')).status, 401);
+  assert.equal((await post('transcribe/prepare', { audio: 'private' })).status, 400);
+  assert.equal(prepared, 0);
+  assert.equal((await post('transcribe/prepare', {})).status, 200);
+  assert.equal(prepared, 1);
+  assert.equal((await post('transcribe', frame, 'wrong')).status, 401);
+  assert.equal((await post('transcribe', frame.subarray(0, -1))).status, 400);
+  const stereo = Buffer.from(frame);
+  stereo[3] = 0x80;
+  assert.equal((await post('transcribe', stereo)).status, 400);
+  assert.equal((await post('transcribe', Buffer.concat(Array(800).fill(frame)))).status, 400);
+  assert.equal((await post('transcribe', Buffer.alloc(512 * 1024 + 1))).status, 413);
+  assert.equal(decoded, 0);
+  const request = post('transcribe', frame);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await post('transcribe', frame)).status, 429);
+  decoding.resolve(pcm);
+  assert.deepEqual((await request).json(), { text: 'private speech' });
+  assert.equal(decoded, 1);
+  assert.equal(events.filter(e => e.stage === 'prepare' && e.status === 200).length, 1);
+  assert.equal(events.filter(e => e.result === 'decoding').length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /private|fff960/);
+});
+
+test('interpretation cannot introduce a message or silently drop local execution', () => {
+  const result = { action: 'start', computer: 'PC', workspace: 'Example', chat: '', model: 'Example',
+    effort: 'high', localOnly: false, message: 'Invented task' };
+  const text = 'On the PC use a local model and count the files';
+  assert.deepEqual(parseVoiceResult(JSON.stringify(result), text), { ...result, message: '', localOnly: true });
+  assert.throws(() => parseVoiceResult(JSON.stringify({ ...result, action: 'approve' }), text));
+  assert.throws(() => parseVoiceResult(JSON.stringify({ ...result, cwd: '/untrusted' }), text));
+});
+
+test('spoken corrections cannot authorize work or replace task text with invented content', () => {
+  const edit = { action: 'start', computer: '', workspace: '', chat: '', model: 'Example',
+    effort: 'high', localOnly: false, message: '' };
+  const words = 'No, use local Example with high effort';
+  assert.deepEqual(parseVoiceResult(JSON.stringify(edit), words, 'review'), { ...edit, localOnly: true });
+  for (const invalid of [{ action: 'accept' }, { action: 'reply' }, { message: 'Do new work' }]) {
+    assert.throws(() => parseVoiceResult(JSON.stringify({ ...edit, ...invalid }), words, 'review'));
+  }
+});
+
+test('LCT selects the local provider without pinning the current model name', () => {
+  const result = { action: 'start', computer: '', workspace: '', chat: '', model: '',
+    effort: '', localOnly: false, message: 'Run tests' };
+  const request = parseVoiceResult(JSON.stringify(result), 'Use LCT. Run tests');
+  assert.equal(request.localOnly, true);
+  assert.equal(request.model, 'lct');
+  const changed = parseVoiceResult(JSON.stringify({ ...result, message: '' }), 'Use my local model instead', 'review');
+  assert.equal(changed.localOnly, true);
+  assert.equal(changed.model, 'default');
+});
+
+test('LCT follows the live endpoint, refreshes OMP and refuses stale confirmations', async t => {
+  const lctURL = 'http://127.0.0.1:6868/v1/models';
+  let active = 'first', cached = 'first', refreshes = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, lctURL);
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.headers, undefined);
+    if (!active) throw new Error('offline');
+    return Response.json({ data: [{ id: active }] });
+  });
+  const mock = inProcessDaemon((message, send) => {
+    const requestId = message?.requestId;
+    if (message?.type === 'get_providers_snapshot_request') {
+      send('get_providers_snapshot_response', { requestId, entries: [
+        { provider: 'omp', status: 'ready', models: [
+          { id: 'lct/' + cached, thinkingOptions: [{ id: 'low', isDefault: true }] },
+          { id: 'lct-other/' + cached }
+        ] },
+        { provider: 'other', status: 'ready', models: [{ id: 'lct/' + cached }] },
+      ] });
+      return true;
+    }
+    if (message?.type === 'refresh_providers_snapshot_request') {
+      assert.deepEqual(message.providers, ['omp']);
+      refreshes++;
+      cached = active;
+      send('refresh_providers_snapshot_response', { requestId, acknowledged: true });
+      return true;
+    }
+  });
+  const gateway = createGateway({ token: TOKEN, webSocketFactory: mock.socketFactory, lctURL });
+  t.after(() => gateway.emit('close'));
+  await new Promise(resolve => setImmediate(resolve));
+  const get = async () => (await inProcessRequest(gateway, 'workspaces', undefined, TOKEN, 'GET')).json();
+  const create = model => inProcessRequest(gateway, 'agents', {
+    serverId: 'mini', workspaceId: 'w', provider: 'omp', model, cwd: '/tmp/work', initialPrompt: 'check'
+  }, TOKEN, 'POST');
+  const local = async () => (await get()).models.filter(m => m.local);
+  assert.deepEqual((await local()).map(m => m.model), ['lct/first']);
+  assert.equal(refreshes, 0);
+  active = 'second';
+  assert.equal((await create('lct/first')).status, 409);
+  assert.deepEqual(await local(), [{ serverId: 'mini', provider: 'omp', model: 'lct/second',
+    efforts: ['low'], defaultEffort: 'low', local: true }]);
+  assert.equal(refreshes, 1);
+  assert.equal((await create('lct/second')).status, 201);
+  active = null;
+  assert.equal((await create('lct/second')).status, 409);
+  assert.deepEqual((await get()).models.map(m => m.provider + '/' + m.model),
+    ['omp/lct-other/second', 'other/lct/second']);
+  assert.deepEqual(mock.requests.filter(m => m.type === 'create_agent_request').map(m => m.config.model), ['lct/second']);
+});
+
 test('authenticated gateway routes with a mock WebSocket daemon', async t => {
+  const interpreted = [];
   let mock;
   try { mock = await mockDaemon(); }
   catch (error) {
@@ -218,6 +403,8 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
   }
   const gateway = createGateway({
     token: TOKEN, daemonURL: mock.port ? 'ws://127.0.0.1:' + mock.port + '/ws' : undefined,
+    interpret: async (text, context) => { interpreted.push([text, context]); return { action: 'running' }; },
+    localModels: ['omp/one/two'],
     auth: { kind: 'localCredential', token: 'mock' }, webSocketFactory: mock.socketFactory,
   });
   t.after(() => {
@@ -239,6 +426,17 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
   }
   await t.test('401 for missing and incorrect tokens', async () => {
     for (const token of ['', 'incorrect']) assert.deepEqual(await call('snapshot', { token, status: 401 }), { error: 'Unauthorized.' });
+  });
+  await t.test('only authenticated dictation reaches the interpreter, with no daemon action', async () => {
+    const body = { text: 'What is running?' };
+    await call('interpret', { body, token: 'wrong', status: 401 });
+    await call('interpret', { body: { ...body, history: [] }, status: 400 });
+    await call('interpret', { body: { text: ' ' }, status: 400 });
+    assert.deepEqual(await call('interpret', { body }), { action: 'running' });
+    await call('interpret', { body: { ...body, context: 'private conversation' }, status: 400 });
+    await call('interpret', { body: { ...body, context: 'review' } });
+    assert.deepEqual(interpreted, [[body.text, undefined], [body.text, 'review']]);
+    assert.ok(!mock.requests.some(request => ['create_agent_request','send_agent_message_request'].includes(request.type)));
   });
   await t.test('snapshot and live update with pending permission priority', async () => {
     let snapshot;
@@ -265,7 +463,7 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     assert.equal(mock.requests.findLast(row => row.type === 'fetch_workspaces_request').page.limit, 20);
     assert.deepEqual(page.models, [
       { serverId: 'mini', provider: 'codex', model: 'example', isDefault: true, efforts: ['low', 'high'], defaultEffort: 'low' },
-      { serverId: 'mini', provider: 'omp', model: 'one/two', efforts: [] },
+      { serverId: 'mini', provider: 'omp', model: 'one/two', efforts: [], local: true },
     ]);
   });
   await t.test('create agent and reject failed creation', async () => {
@@ -460,4 +658,435 @@ test('aggregates connected hosts and routes operations by server ID', async t =>
   snapshot = await call('snapshot');
   assert.equal(openCount, 2);
   assert.ok(snapshot.agents.some(row => row.serverId === 'air'));
+});
+
+test('quick asks resolve the PC home directory and prefer its main Downloads workspace', async t => {
+  const { homedir } = await import('node:os');
+  const cwd = homedir() + '/Downloads';
+  const daemon = inProcessDaemon((message, send) => {
+    if (message?.type !== 'fetch_workspaces_request') return false;
+    send('fetch_workspaces_response', { requestId: message.requestId, entries: [
+      { id: 'other', name: 'Downloads', workspaceDirectory: '/tmp/Downloads' },
+      { id: 'old', name: 'Previous', workspaceDirectory: cwd },
+      { id: 'main', name: 'Downloads', workspaceDirectory: cwd },
+    ] });
+    assert.equal(message.filter.cwd, cwd);
+    return true;
+  });
+  const gateway = createGateway({ token: TOKEN, webSocketFactory: daemon.socketFactory });
+  t.after(() => gateway.emit('close'));
+  await new Promise(resolve => setImmediate(resolve));
+  const page = await inProcessRequest(gateway, 'workspaces?downloads=1', undefined, TOKEN, 'GET');
+  assert.deepEqual(page.json().workspaces.map(row => row.id), ['main']);
+});
+
+test('only the Watch quick context supports direct asks and local-only requests stay local', () => {
+  const result = { action: 'quick', message: '', computer: '', workspace: '', model: '', effort: '', chat: '', localOnly: false };
+  assert.throws(() => parseVoiceResult(JSON.stringify(result), 'Hello'));
+  assert.throws(() => parseVoiceResult(JSON.stringify(result), 'Hello', 'review'));
+  const ask = parseVoiceResult(JSON.stringify(result), 'Use my local model to list files', 'quick');
+  assert.equal(ask.localOnly, true);
+});
+
+test('Watch interpretation uses the active LCT model, or falls back once without dispatching work', async t => {
+  const mock = inProcessDaemon();
+  const calls = [];
+  const local = [], events = [];
+  const text = 'Use LCT with high effort instead';
+  const request = { text, context: 'review' };
+  const proposal = { action: 'start', computer: '', workspace: '', model: '', effort: 'high', chat: '', message: '', localOnly: false };
+  let active = 'one', busy = false, output = proposal;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    switch (new URL(url).pathname) {
+      case '/v1/models': return Response.json({ data: active ? [{ id: active }] : [] });
+      case '/metrics': return new Response('llamacpp:requests_processing ' + Number(busy));
+      case '/v1/chat/completions': {
+        const body = JSON.parse(options.body);
+        local.push(body);
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(output) } }] });
+      }
+      default: throw new Error('Unexpected endpoint');
+    }
+  });
+  const gateway = createGateway({
+    token: TOKEN, webSocketFactory: mock.socketFactory, lctURL: 'http://127.0.0.1:6868/v1/models',
+    voiceLog: event => events.push(event),
+    interpret: async (...args) => { calls.push(args); return { action: 'clarify' }; },
+  });
+  t.after(() => gateway.emit('close'));
+  const ask = async () => (await inProcessRequest(gateway, 'interpret', request, TOKEN, 'POST')).json();
+  assert.deepEqual(await ask(), { ...proposal, model: 'lct', localOnly: true });
+  active = 'two';
+  assert.equal((await ask()).action, 'start');
+  assert.deepEqual(calls, []);
+  assert.deepEqual(local.map(body => body.model), ['one', 'two']);
+  assert.equal(local[0].messages.length, 2);
+  assert.deepEqual(local[0].messages[1], { role: 'user', content: text });
+  assert.equal(local[0].tools, undefined);
+  busy = true;
+  assert.equal((await ask()).action, 'clarify');
+  busy = false;
+  active = '';
+  assert.equal((await ask()).action, 'clarify');
+  assert.equal(local.length, 2);
+  active = 'two';
+  output = { ...proposal, action: 'approve' };
+  assert.equal((await ask()).action, 'clarify');
+  output = { ...proposal, message: 'invented' };
+  assert.equal((await ask()).action, 'clarify');
+  assert.equal(local.length, 4);
+  assert.deepEqual(events.map(e => e.result).filter(result => result.startsWith('local')),
+    ['local', 'local', 'local_busy', 'local_offline', 'local_invalid', 'local_invalid']);
+  assert.equal(events.filter(e => e.result === 'codex').length, 4);
+  assert.deepEqual(calls, Array(4).fill([text, 'review']));
+  assert.ok(!mock.requests.some(req => ['create_agent_request', 'send_agent_message_request'].includes(req.type)));
+});
+
+test('a stalled local model does not block or race the interpreter fallback', async t => {
+  let stall = '/v1/models';
+  const aborted = [], events = [];
+  t.mock.method(globalThis, 'fetch', (url, { signal }) => {
+    const path = new URL(url).pathname;
+    if (path === stall) return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => { aborted.push(path); reject(signal.reason); }, { once: true });
+    });
+    return Promise.resolve(path === '/metrics' ? new Response('', { status: 200 }) : Response.json({ data: [{ id: 'one' }] }));
+  });
+  const calls = [];
+  const gateway = createGateway({
+    token: TOKEN, webSocketFactory: inProcessDaemon().socketFactory, lctURL: 'http://127.0.0.1:6868/v1/models',
+    interpret: async text => { calls.push(text); return { action: 'running' }; },
+    voiceLog: event => events.push(event),
+  });
+  t.after(() => gateway.emit('close'));
+  const timer = setTimeout(() => {}, 3000);
+  t.after(() => clearTimeout(timer));
+  for (stall of ['/v1/models', '/v1/chat/completions']) {
+    const result = await inProcessRequest(gateway, 'interpret', { text: 'Status' }, TOKEN, 'POST');
+    assert.equal(result.json().action, 'running');
+    assert.equal(aborted.at(-1), stall);
+  }
+  assert.deepEqual(calls, ['Status', 'Status']);
+  assert.equal(events.filter(e => e.result === 'local_timeout').length, 2);
+});
+
+test('voice creates use a stable daemon receipt, direct work and no extra tool grants', async t => {
+  const mock = inProcessDaemon();
+  const gateway = createGateway({ token: TOKEN, webSocketFactory: mock.socketFactory });
+  t.after(() => gateway.emit('close'));
+  await new Promise(resolve => setImmediate(resolve));
+  const trace = '12345678-ABCD-4321-ABCD-123456789ABC';
+  const body = { workspaceId: 'w', cwd: '/tmp/work', provider: 'omp', model: 'example',
+    effort: 'high', initialPrompt: 'Check the latest PDF without changing anything.' };
+  const create = (id, prompt = body.initialPrompt) => inProcessRequest(gateway, 'agents',
+    { ...body, initialPrompt: prompt }, TOKEN, 'POST', undefined, undefined, id);
+  const offset = mock.requests.length;
+  for (const text of [
+    'Start a new chat in the downloads folder and check',
+    '  Can you   please open a new task to list my files?',
+    'Hey Siri, please ask Paseo to create an agent for me.',
+    'I’d like you to start another conversation.',
+    'New chat, tell me a joke.',
+  ]) assert.equal((await create(trace, text)).status, 422);
+  assert.equal((await create('invalid')).status, 400);
+  assert.equal(mock.requests.length, offset);
+
+  for (const id of [trace, trace.toLowerCase()]) {
+    const response = await create(id);
+    assert.equal(response.status, 201);
+    assert.equal(response.json().agentId, 'voice');
+    assert.equal(response.json().agent.id, 'voice');
+  }
+  const [first, second] = mock.requests.slice(offset);
+  assert.equal(first.type, 'agent.create.request');
+  assert.equal(first.idempotencyKey, 'watch-voice:' + trace.toLowerCase());
+  assert.notEqual(first.requestId, second.requestId);
+  assert.deepEqual({ ...second, requestId: first.requestId }, first);
+  assert.equal(first.initialPrompt, body.initialPrompt);
+  assert.equal(first.workspaceId, 'w');
+  const { systemPrompt, ...config } = first.config;
+  assert.match(systemPrompt, /already/i);
+  assert.match(systemPrompt, /permission/i);
+  assert.deepEqual(config, { cwd: '/tmp/work', provider: 'omp', model: 'example', thinkingOptionId: 'high' });
+  await create('22345678-ABCD-4321-ABCD-123456789ABC', 'Explain how to start a new chat.');
+  assert.notEqual(mock.requests.at(-1).idempotencyKey, first.idempotencyKey);
+
+  assert.equal((await create(undefined, 'Start a new chat')).status, 201);
+  assert.equal(mock.requests.at(-1).type, 'create_agent_request');
+  assert.deepEqual(mock.requests.at(-1).config, config);
+});
+
+test('voice create rejects partial receipts and never retries as a legacy create', async t => {
+  const calls = [];
+  const mock = inProcessDaemon((request, send) => {
+    if (request?.type !== 'agent.create.request') return false;
+    calls.push(request);
+    send('agent.create.response', { requestId: request.requestId, error: 'private failure',
+      agent: agent('partial', '2026-01-04T00:00:00Z'), creation: { phase: 'failed', outcomeUnknown: true } });
+    return true;
+  });
+  const gateway = createGateway({ token: TOKEN, webSocketFactory: mock.socketFactory });
+  t.after(() => gateway.emit('close'));
+  await new Promise(resolve => setImmediate(resolve));
+  const response = await inProcessRequest(gateway, 'agents', {
+    workspaceId: 'w', cwd: '/tmp/work', provider: 'codex', model: 'example', initialPrompt: 'Check my PDF',
+  }, TOKEN, 'POST', undefined, undefined, '12345678-ABCD-4321-ABCD-123456789ABC');
+  assert.equal(response.status, 422);
+  assert.doesNotMatch(response.text(), /private failure/);
+  assert.equal(calls.length, 1);
+  assert.ok(!mock.requests.some(row => row.type === 'create_agent_request'));
+  const snapshot = await inProcessRequest(gateway, 'snapshot', undefined, TOKEN, 'GET');
+  assert.ok(!snapshot.json().agents.some(entry => entry.agent.id === 'partial'));
+});
+
+test('voice events correlate only authenticated attempts and never contain request data', async t => {
+  const events = [];
+  const trace = '12345678-ABCD-4321-ABCD-123456789ABC';
+  const gateway = createGateway({
+    token: TOKEN, webSocketFactory: inProcessDaemon().socketFactory,
+    voiceLog: event => events.push(event),
+    interpret: async () => { throw new DOMException('private error', 'TimeoutError'); },
+  });
+  t.after(() => gateway.emit('close'));
+  await new Promise(resolve => setImmediate(resolve));
+  const request = (path, body, id = trace, auth = TOKEN) =>
+    inProcessRequest(gateway, path, body, auth, body ? 'POST' : 'GET', undefined, undefined, id);
+  await request('interpret', { text: 'private request' }, trace, 'wrong');
+  await request('snapshot');
+  await request('agents/private/timeline');
+  await request('workspaces', undefined, 'private trace');
+  await request('agents', {}, null);
+  assert.equal(events.length, 0);
+  await request('transcribe', {});
+  await request('interpret', { text: 'private request' });
+  await request('workspaces?private=query');
+  await request('agents', { model: 'private model', workspaceId: 'w', cwd: '/private', provider: 'test', initialPrompt: 'private' });
+  await request('agents/private/messages', { messageId: 'private-id', text: 'private text' });
+  assert.deepEqual(events.filter(e => e.result === 'start').map(e => e.stage),
+    ['transcribe', 'interpret', 'workspaces', 'create', 'send']);
+  assert.deepEqual(events.filter(e => e.status).map(e => [e.status, e.result]),
+    [[404, 'setup_error'], [503, 'timeout'], [200, 'ok'], [201, 'ok'], [200, 'ok']]);
+  assert.ok(events.every(e => e.trace === trace && e.elapsedMs >= 0 && Number.isFinite(Date.parse(e.time))));
+  await request('interpret', { text: 'private' }, 'private-header');
+  assert.notEqual(events.at(-1).trace, trace);
+  assert.doesNotMatch(JSON.stringify(events), /private|local-test-token/);
+});
+
+test('voice log stays bounded and owner-only across restarts, even after a burst', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'watch-log-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'voice-events.json');
+  const record = voiceEventLog(file);
+  await Promise.all(Array.from({ length: 250 }, (_, elapsedMs) => record({ elapsedMs })));
+  await voiceEventLog(file)({ elapsedMs: 250 });
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(saved.length, 160);
+  assert.equal(saved[0].elapsedMs, 91);
+  assert.equal(saved.at(-1).elapsedMs, 250);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  await voiceEventLog(join(file, 'cannot-write'))({ elapsedMs: 251 });
+});
+
+test('initial voice requests distinguish refusals and blocked controls, preserving local-only review', () => {
+  const request = { action: 'clarify', computer: '', workspace: '', chat: '', model: '', effort: '', message: '', localOnly: false };
+  for (const context of ['quick', undefined]) {
+    for (const [action, text] of [['cancel', 'Never mind'], ['blocked', 'Stop this agent']]) {
+      assert.equal(parseVoiceResult(JSON.stringify({ ...request, action }), text, context).action, action);
+    }
+    const local = parseVoiceResult(JSON.stringify(request), 'Use L.C.T. for this', context);
+    assert.equal(local.localOnly, true);
+    assert.equal(local.model, 'lct');
+  }
+  assert.throws(() => parseVoiceResult(JSON.stringify({ ...request, action: 'blocked' }), 'Stop', 'review'));
+});
+
+test('only uncertain initial dictation gets a second opinion, without losing its context or destination', async t => {
+  const calls = [], events = [];
+  const mock = inProcessDaemon();
+  const empty = { action: 'clarify', computer: '', workspace: '', chat: '', model: '', effort: '', message: '', localOnly: false };
+  let local = empty, secondary = { ...empty, action: 'quick' };
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).pathname === '/v1/models') return Response.json({ data: [{ id: 'active' }] });
+    if (new URL(url).pathname === '/metrics') return new Response('');
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(local) } }] });
+  });
+  const gateway = createGateway({
+    token: TOKEN, webSocketFactory: mock.socketFactory, lctURL: 'http://127.0.0.1:6868/v1/models',
+    voiceLog: event => events.push(event),
+    interpret: async (...args) => {
+      calls.push(args);
+      if (!secondary) throw new Error('private failure');
+      return secondary;
+    },
+  });
+  t.after(() => gateway.emit('close'));
+  const text = 'Check for unsent drafts in my email and list them.';
+  const ask = async context => (await inProcessRequest(gateway, 'interpret', { text, context }, TOKEN, 'POST')).json();
+  assert.deepEqual(await ask('quick'), secondary);
+  secondary = { ...empty, action: 'start', message: text };
+  assert.deepEqual(await ask(), secondary);
+  assert.deepEqual(calls, [[text, 'quick'], [text, undefined]]);
+  assert.deepEqual(await ask('review'), empty);
+  for (const action of ['cancel', 'blocked', 'quick', 'running']) {
+    local = { ...empty, action };
+    assert.deepEqual(await ask('quick'), local);
+  }
+  assert.equal(calls.length, 2);
+  secondary = { ...empty, action: 'quick' };
+  local = { ...empty, localOnly: true };
+  assert.equal((await ask('quick')).localOnly, true);
+  local = { ...empty, computer: 'Mac', model: 'private model' };
+  assert.deepEqual(await ask('quick'), local);
+  secondary = empty;
+  local = empty;
+  assert.deepEqual(await ask('quick'), empty);
+  secondary = null;
+  assert.deepEqual(await ask('quick'), local);
+  assert.equal(calls.length, 6);
+  local = { ...empty, action: 'start' };
+  secondary = { ...empty, action: 'quick' };
+  assert.deepEqual(await ask('quick'), secondary);
+  assert.deepEqual(calls.at(-1), [text, 'quick']);
+  assert.deepEqual(await ask('task'), local);
+  assert.equal(calls.length, 7);
+  assert.equal(events.filter(e => e.result === 'local_missing_task').length, 1);
+  assert.equal(events.filter(e => e.result === 'local_uncertain').length, 6);
+  assert.ok(events.some(e => e.result === 'needs_review'));
+  assert.doesNotMatch(JSON.stringify(events), /private|unsent/);
+  assert.ok(!mock.requests.some(req => ['create_agent_request', 'send_agent_message_request'].includes(req.type)));
+});
+
+test('Watch interpretation recovers the original casing but rejects a changed instruction', () => {
+  const text = 'Start a new chat in Downloads and check the newest files without changing anything.';
+  const result = { action: 'quick', computer: '', chat: '', workspace: '', model: '', effort: '',
+    message: 'Check the newest files without changing anything.', localOnly: false };
+  const task = parseVoiceResult(JSON.stringify(result), text, 'quick');
+  assert.equal(task.message, 'check the newest files without changing anything.');
+  assert.ok(text.includes(task.message));
+  assert.throws(() => parseVoiceResult(JSON.stringify({ ...result, message: 'Change the newest files.' }), text, 'quick'));
+});
+
+test('a paraphrased final task falls back to review without accepting the model text', () => {
+  const words = 'Open a new chat on my Mac in Downloads and check the three newest files.';
+  const draft = { action: 'quick', computer: 'Mac', chat: '', workspace: 'Downloads', model: '', effort: '',
+    message: 'Check the three newest files in Downloads.', localOnly: false };
+  assert.deepEqual(finalVoiceResult(JSON.stringify(draft), words, 'quick'), {
+    ...draft, action: 'clarify', message: '',
+  });
+  const local = finalVoiceResult(JSON.stringify({ ...draft, computer: 'PC' }), 'Use my local model to check files.', 'quick');
+  assert.equal(local.localOnly, true);
+  assert.equal(local.action, 'clarify');
+  for (const invalid of [{ action: 'reply' }, { action: 'approve' }, { computer: 'Other' }, { extra: 'unsupported' }]) {
+    assert.throws(() => finalVoiceResult(JSON.stringify({ ...draft, ...invalid }), words, 'quick'));
+  }
+  assert.throws(() => finalVoiceResult(JSON.stringify({ ...draft, action: 'start' }), words, 'review'));
+});
+
+const speechFrame = Buffer.from('fff9606001600000d00007', 'hex');
+function speechPost(server, path = 'transcribe?quick=1', token = TOKEN) {
+  return inProcessRequest(server, path, speechFrame, token, 'POST', undefined, undefined, undefined, 'audio/aac');
+}
+
+test('only quick dictation bundles an interpretation, with one trace and no daemon action', async t => {
+  const events = [], calls = [];
+  const mock = inProcessDaemon();
+  const text = 'Check the latest document on my Mac.';
+  const intent = { action: 'quick', computer: 'Mac' };
+  const server = createGateway({
+    token: TOKEN, webSocketFactory: mock.socketFactory, voiceLog: event => events.push(event),
+    decodeAudio: audio => audio, transcribe: () => text,
+    interpret: async (...args) => { calls.push(args); return intent; },
+  });
+  t.after(() => server.emit('close'));
+  await new Promise(resolve => setImmediate(resolve));
+  const offset = mock.requests.length;
+  assert.equal((await speechPost(server, 'transcribe?quick=1', 'wrong')).status, 401);
+  for (const path of ['transcribe', 'transcribe?quick=0', 'transcribe?quick=1&quick=0', 'transcribe?context=quick']) {
+    assert.deepEqual((await speechPost(server, path)).json(), { text });
+  }
+  assert.deepEqual(calls, []);
+  events.length = 0;
+  assert.deepEqual((await speechPost(server)).json(), { text, intent });
+  assert.deepEqual(calls, [[text, 'quick']]);
+  assert.deepEqual(events.filter(e => e.status).map(e => [e.stage, e.result, e.status]), [
+    ['transcribe', 'speech', 200], ['interpret', 'codex', 200],
+  ]);
+  assert.equal(new Set(events.map(e => e.trace)).size, 1);
+  assert.doesNotMatch(JSON.stringify(events), /document|Mac|fff96060|local-test-token/);
+  assert.deepEqual(mock.requests.slice(offset), []);
+});
+
+test('quick mode skips built-in Watch responses and keeps speech when interpretation is unavailable', async t => {
+  let text = '', calls = 0;
+  const events = [];
+  const server = createGateway({
+    token: TOKEN, webSocketFactory: inProcessDaemon().socketFactory, voiceLog: event => events.push(event),
+    decodeAudio: audio => audio, transcribe: () => text,
+    interpret: async () => { calls++; throw new Error('private failure'); },
+  });
+  t.after(() => server.emit('close'));
+  for (text of ['', 'Cancel.', 'No, thank you!', 'Yes, go ahead.', 'What’s running?', 'Which agents need me?',
+    'Start a new chat in Downloads.', 'Start a new chat in the Downloads folder and check.',
+    'Create a task on my Mac, then summarize.', 'Start a chat in my api-client project.']) {
+    assert.deepEqual((await speechPost(server)).json(), { text });
+  }
+  assert.equal(calls, 0);
+  for (text of ['Start a new chat in Downloads and check the latest document.', 'Whats running?', 'Help me start a chat.']) {
+    const response = await speechPost(server);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.json(), { text, intent: null });
+  }
+  assert.equal(calls, 3);
+  assert.equal(events.at(-1).status, 503);
+  assert.doesNotMatch(JSON.stringify(events), /private|document/);
+});
+
+test('quick interpretation releases the speech slot and shares the standalone interpreter lock', async t => {
+  let count = 0;
+  const started = Promise.withResolvers(), pending = Promise.withResolvers();
+  const server = createGateway({
+    token: TOKEN, webSocketFactory: inProcessDaemon().socketFactory,
+    decodeAudio: audio => audio, transcribe: () => 'Count my files.',
+    interpret: async () => { count++; started.resolve(); return pending.promise; },
+  });
+  t.after(() => server.emit('close'));
+  const first = speechPost(server);
+  assert.equal(await Promise.race([started.promise.then(() => true), first.then(() => false)]), true);
+  assert.deepEqual((await speechPost(server)).json(), { text: 'Count my files.', intent: null });
+  assert.equal((await inProcessRequest(server, 'interpret', { text: 'Other' }, TOKEN, 'POST')).status, 429);
+  assert.equal(count, 1);
+  pending.resolve({ action: 'quick' });
+  assert.deepEqual((await first).json(), { text: 'Count my files.', intent: { action: 'quick' } });
+});
+
+test('disconnect stops quick interpretation but preserves an in-flight create receipt', async t => {
+  const events = [];
+  let response;
+  const disconnect = () => {
+    response.destroyed = true;
+    response.emit('close');
+    response.end();
+  };
+  const mock = inProcessDaemon(message => {
+    if (message?.type === 'agent.create.request') disconnect();
+  });
+  const server = createGateway({
+    token: TOKEN, webSocketFactory: mock.socketFactory, voiceLog: event => events.push(event),
+    decodeAudio: audio => audio, transcribe: () => { disconnect(); return 'Count my files.'; },
+    interpret: t.mock.fn(),
+  });
+  server.on('request', (_, res) => { response = res; });
+  t.after(() => server.emit('close'));
+  await speechPost(server);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.at(-1).result, 'disconnected');
+  assert.ok(!events.some(e => e.stage === 'interpret'));
+  await inProcessRequest(server, 'agents', {
+    model: 'test', workspaceId: 'w', cwd: '/tmp', provider: 'test', initialPrompt: 'Count my files.',
+  }, TOKEN, 'POST', undefined, undefined, '12345678-ABCD-4321-ABCD-123456789ABC');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events.filter(e => e.stage === 'create').map(e => [e.result, e.status]), [
+    ['start', undefined], ['disconnected', undefined], ['ok', 201],
+  ]);
 });
